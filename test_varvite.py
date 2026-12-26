@@ -682,6 +682,17 @@ class Interrupted(Case):
                 self.assertEqual(list(self.store._tmp.iterdir()), [])
         self.assertGreaterEqual(killed, 5)
 
+    def test_a_restore_that_is_told_to_stop_leaves_nothing(self):
+        self.write("a", os.urandom(1000))
+        self.store.create(self.tree)
+        code = "import varvite, os, signal\nreal = varvite.Store._fill\ndef fill(*a): real(*a); os.kill(os.getpid(), signal.{}); print('went on')\nvarvite.Store._fill = fill\nvarvite.main()"
+        for ending in ("SIGTERM", "SIGHUP"):
+            done = subprocess.run([sys.executable, "-c", code.format(ending), "restore", self.store.root, "latest", self.top / "out"], cwd=HERE, capture_output=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertEqual({p.name for p in self.top.iterdir()}, {"tree", "store"}, done.stderr)
+        ignored = "import signal\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\n" + code.format("SIGHUP")  # as under nohup
+        self.assertEqual(subprocess.run([sys.executable, "-c", ignored, "restore", self.store.root, "latest", self.top / "out"], cwd=HERE, capture_output=True).returncode, 0)
+
     def test_a_full_disk(self):
         self.write("a", b"1")
         self.store.create(self.tree)
@@ -749,7 +760,7 @@ SSH = """#!/bin/sh
 for command; do :; done
 printf '%b' "$NOISE"
 [ -n "$INSTEAD" ] && command=$INSTEAD
-if [ -n "$BREAKS" ]; then "$PASS_ON" "$BREAKS" | sh -c "exec $command" 2>/dev/null; else exec sh -c "exec $command"; fi
+if [ -n "$BREAKS" ]; then "$PASS_ON" "$BREAKS" | sh -c "exec $command" 2>/dev/null; exit 255; else exec sh -c "exec $command"; fi
 """
 PASS_ON = f"""#!{sys.executable}
 import os, sys
@@ -818,6 +829,17 @@ class OtherMachine(Far, Case):
 
     def packs_(self):
         return list(self.here.packs.iterdir())
+
+    def test_a_dropped_line_has_an_error_of_its_own(self):
+        """So that a caller can tell what is worth doing again from what is not."""
+        self.write("a", b"1")
+        for limit in (0, 9, len((HERE / "varvite.py").read_bytes()) + 200):
+            with mock.patch.dict(os.environ, BREAKS=str(limit)), self.assertRaises(V.Disconnected, msg=limit):
+                self.store.create(self.tree)
+        for instead in ("echo hello", "echo varvite wants its code 3 9", "echo varvite receives 99"):
+            with mock.patch.dict(os.environ, INSTEAD=instead), self.assertRaises(V.VarviteError) as caught:
+                self.store.snapshots()
+            self.assertNotIsInstance(caught.exception, V.Disconnected)
 
     def test_a_line_that_breaks_while_the_snapshot_is_made(self):
         self.write("a", b"1")

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -39,7 +40,7 @@ try:
 except ImportError:
     raise ImportError("Varvite needs Python 3.14 or newer, which has Zstandard built in.") from None
 
-__all__ = ["Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy"]
+__all__ = ["Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
 
 FORMAT = 2            # 2: a file in several pieces may be cut anywhere. 1: every 8 MB. A snapshot without such a file is still written as 1
 BLOCK = 8 << 20       # the largest piece. A file up to this size is one piece; a larger one is cut where its contents suggest it
@@ -82,6 +83,10 @@ class NotFound(VarviteError):
 
 class Busy(VarviteError):
     """Another process is writing to the store."""
+
+
+class Disconnected(VarviteError):
+    """The line to the other machine broke, or there was none. The same call can be made again, and goes on from what arrived."""
 
 
 @dataclass(frozen=True)
@@ -1008,7 +1013,11 @@ class _Line:
             if line.startswith((b"varvite wants ", b"varvite receives ")):
                 return line.decode().split()
             heard += len(line)
-        raise VarviteError(f"{self.host} did not answer as Varvite does")
+        try:
+            dropped = heard < 1 << 16 and self.ssh.wait(10) == 255  # what ssh says when it was ssh that failed
+        except subprocess.TimeoutExpired:
+            dropped = True
+        raise (Disconnected if dropped else VarviteError)(f"{self.host} did not answer as Varvite does")
 
     def _say(self, about, data=b""):
         try:
@@ -1016,7 +1025,7 @@ class _Line:
             self.ssh.stdin.write(data)
             self.ssh.stdin.flush()
         except OSError as problem:
-            raise _Broken(f"the connection to {self.host} broke") from problem
+            raise Disconnected(f"the connection to {self.host} broke") from problem
 
     def call(self, call, data=b"", /, **more):
         self._say({"call": call, "size": len(data), **more}, data)
@@ -1026,7 +1035,7 @@ class _Line:
         except BROKEN:  # half a line
             answer, about = b"", {"size": -1}
         if len(answer) != about["size"]:
-            raise _Broken(f"the connection to {self.host} broke")
+            raise Disconnected(f"the connection to {self.host} broke")
         if kind := about.get("error"):
             known = {c.__name__: c for c in (SourceChanged, Damaged, NotFound, Busy)}
             raise known.get(kind, VarviteError)(about.get("problems") or f"{self.host}: {about.get('text')}")
@@ -1039,10 +1048,6 @@ class _Line:
             self.ssh.stdin.close()
         self.ssh.stdout.close()
         self.ssh.wait()
-
-
-class _Broken(VarviteError):
-    pass
 
 
 def _size_of(about):
@@ -1136,8 +1141,8 @@ class _FarWriter:
     def publish(self, entries, about):
         try:
             return _as_sent(json.loads(self.line.call("publish", zstd.compress(_lines(about, *entries)))))
-        except _Broken as problem:
-            raise VarviteError(f"{problem} just when the snapshot was being made. List the snapshots there to see whether it exists") from None
+        except Disconnected as problem:
+            raise Disconnected(f"{problem} just when the snapshot was being made. List the snapshots there to see whether it exists") from None
 
 
 class Remote(_Target):
@@ -1243,6 +1248,9 @@ def main(argv=None):
             ("--only", {"action": "append", "default": [], "metavar": "PATH", "help": "a file or folder in the snapshot; may be repeated"}))
     command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}))
     args = parser.parse_args(argv)
+    for ending in (signal.SIGTERM, signal.SIGHUP):  # when told to stop, remove what is only half written first
+        if signal.getsignal(ending) is signal.SIG_DFL:  # nohup, for one, has it ignored
+            signal.signal(ending, lambda number, frame: sys.exit(128 + number))
     if args.command in ("create", "send") and not args.from_command and len(args.source) > 1:
         parser.error("one folder at a time")
     try:
