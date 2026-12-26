@@ -1,5 +1,6 @@
 """What Varvite promises, tested. Run: python3 -m unittest (in this folder)."""
 import hashlib
+import io
 import json
 import os
 import random
@@ -48,6 +49,9 @@ class Case(unittest.TestCase):
 
     def packs(self):
         return sorted(self.store.packs.glob("*"))
+
+    def header(self, snap):
+        return V._read_manifest(next(p for p in self.store.manifests.iterdir() if p.name.startswith(snap.id)))[0]
 
     def spoil(self, path, at=-9):
         data = bytearray(path.read_bytes())
@@ -133,7 +137,7 @@ class RoundTrip(Case):
         snap = self.store.create(self.tree, exclude=["cache", "**/*.tmp"])
         self.assertEqual(set(snap.entries()), {".", "keep", "deep"})
         self.assertFalse(snap.covers(self.tree / "cache/x"))
-        self.assertEqual(V._read_manifest(snap.manifest)[0]["exclude"], ["cache", "**/*.tmp"])
+        self.assertEqual(self.header(snap)["exclude"], ["cache", "**/*.tmp"])
 
     def test_one_pattern_or_path_may_be_a_plain_string(self):
         for name in ("a", "b", "ab", "x.tmp"):
@@ -161,6 +165,62 @@ class RoundTrip(Case):
         for e in lines:
             if e["kind"] == "file":
                 self.assertEqual((out / "data" / e["sha256"]).read_bytes(), (self.tree / e["path"]).read_bytes())
+
+
+def rows(n, seed=1):
+    """Something like a dump of a table."""
+    rnd = random.Random(seed)
+    return b"".join(b"%d\t%s\t%d\n" % (i, rnd.randbytes(12).hex().encode(), rnd.randrange(10**6)) for i in range(n))
+
+
+class Dribble(io.RawIOBase):
+    """A pipe that hands over a little at a time."""
+
+    def __init__(self, data):
+        self.data, self.rnd = io.BytesIO(data), random.Random(5)
+
+    def readable(self):
+        return True
+
+    def readinto(self, room):
+        some = self.data.read(self.rnd.randint(1, min(len(room), 70_000)))
+        room[:len(some)] = some
+        return len(some)
+
+
+class Cutting(Case):
+    def cuts(self, data):
+        return [len(piece) for piece in V._cut(io.BytesIO(data))]
+
+    def test_where_the_cuts_are(self):
+        """If this fails, every large file in every store counts as new once. Only change it knowing that."""
+        self.assertEqual(self.cuts(random.Random(1).randbytes(20 << 20)), [1886174, 1354137, 2156494, 2672853, 1120952, 1159042, 2175064, 2438410, 1839201, 3224241, 944952])
+        self.assertEqual(self.cuts(rows(500_000)), [1113022, 1080935, 1758825, 1152563, 1814410, 2753829, 1324095, 1563112, 2680569, 1928154, 1901471, 262206])
+        self.assertEqual(self.cuts(bytes(20 << 20)), [8 << 20, 8 << 20, 4 << 20])
+
+    def test_pieces_are_the_file_and_neither_too_small_nor_too_large(self):
+        for data in (rows(400_000), random.Random(2).randbytes(V.BLOCK + 1), bytes(range(256)) * 70_000, b"one row\n" * 2_000_000, os.urandom(V.BLOCK * 2)):
+            pieces = list(V._cut(io.BytesIO(data)))
+            self.assertEqual(b"".join(pieces), data)
+            self.assertTrue(all(V.SMALLEST < len(p) <= V.BLOCK for p in pieces[:-1]) and pieces[-1])
+            self.assertEqual(pieces, list(V._cut(io.BufferedReader(Dribble(data)))))
+
+    def test_small_files_stay_whole(self):
+        for size in (0, 1, V.SMALLEST + 1, V.BLOCK):
+            self.assertEqual(self.cuts(os.urandom(size)), [size] if size else [])
+
+    def test_a_row_added_or_removed_early_stores_little(self):
+        table = rows(900_000)
+        self.write("dump.sql", table)
+        whole = self.store.create(self.tree).new_bytes
+        self.assertEqual(whole, len(table))
+        middle = table.index(b"\n", 6_000_000) + 1
+        for changed in (b"-- a new first line\n" + table, table[:middle] + rows(1, seed=9) + table[middle:], table[middle:], table + rows(5)):
+            self.write("dump.sql", changed)
+            self.assertLess(self.store.create(self.tree).new_bytes, whole // 4)
+        self.store.restore("latest", self.top / "out")
+        self.assertEqual((self.top / "out/dump.sql").read_bytes(), changed)
+        self.assertEqual(len(self.store.verify()), 5)
 
 
 class OnlyWhatIsNew(Case):
@@ -320,36 +380,84 @@ class DamageIsFound(Case):
         self.write("b", b"so that the new pack is another one")
         self.assertEqual([len(s.damaged) for s in (self.store.create(self.tree), *self.store.verify())], [1, 1, 1])
 
-    def test_a_pack_that_does_not_read_back_is_never_published(self):
+    def test_what_does_not_read_back_is_never_published(self):
         self.write("a", b"1")
-        with mock.patch.object(V.Store, "_zstd", lambda self, f: V.zstd.ZstdFile(Torn(f), "wb")):
+        real = V._settle
+
+        def spoiling(fd):  # a disk that changes a byte on its way in
+            real(fd)
+            os.pwrite(fd, bytes([os.pread(fd, 1, 9)[0] ^ 1]), 9)
+        self.store.create(self.tree)
+        self.write("a", b"2")
+        before = [*self.packs(), *self.store.manifests.iterdir()]
+        with mock.patch.object(V, "_settle", spoiling):
             with self.assertRaises(V.Damaged):
                 self.store.create(self.tree)
-        self.assertEqual((self.packs(), self.store.snapshots(), list(self.store._tmp.iterdir())), ([], [], []))
-
+        self.assertEqual(([*self.packs(), *self.store.manifests.iterdir()], list(self.store._tmp.iterdir())), (before, []))
 
     def test_a_disk_that_returns_an_older_pack(self):
         self.write("a", b"old")
         self.store.create(self.tree)
-        older, real = self.packs()[0], V._members
+        older, real = self.packs()[0], V._open_disk
         self.write("a", b"new")
-        with mock.patch.object(V, "_members", side_effect=lambda p: real(older)), self.assertRaises(V.Damaged):
+        with mock.patch.object(V, "_open_disk", side_effect=lambda p: real(older)), self.assertRaises(V.Damaged):
             self.store.create(self.tree)
         self.assertEqual((len(self.packs()), len(self.store.verify())), (1, 1))
 
+    def test_a_writer_takes_only_what_is_sound(self):
+        """What a sender could get wrong, or could send on purpose. None of it may count as stored, or leave anything behind."""
+        self.write("a", b"1")
+        self.store.create(self.tree)
+        writer, before = V._Writer(self.store, 0), self.packs()
+        good = V._make_pack({V._hash(b"x"): b"x"}, 1)
+        large = V._make_pack({V._hash(bytes(V.BLOCK + 1)): bytes(V.BLOCK + 1)}, 1)
+        tar = lambda index: V.zstd.compress(self.tar({"index.json": json.dumps(index).encode()}))
+        empty = V._hash(b"")
+        for bad in (good + b"junk", V.zstd.compress(self.tar({"index.json": json.dumps({"blocks": {empty: 0}}).encode(), "else/" + empty: b""})),
+                    tar({"blocks": []}), tar({"blocks": {"x": "1"}}), tar({}), tar([]), b"", b"noise", good[:-5], good[:20] + b"?" + good[21:], V._make_pack({V._hash(b"x"): b"y"}, 1), large):
+            with self.assertRaises(V.Damaged, msg=bad[:30]):
+                writer.put(bad)
+        self.assertEqual((self.packs(), list(self.store._tmp.iterdir())), (before, []))
+        about = {"label": "", "source": "x", "exclude": [], "created": None}
+        top, file = {"path": ".", "kind": "dir", "mode": 0o700, "mtime_ns": 1}, {"path": "f", "kind": "file", "mode": 0o600, "mtime_ns": 1, "size": 1, "sha256": V._hash(b"x")}
+        link = {"path": "f", "kind": "link", "target": "/etc", "mtime_ns": 1}
+        for entries in ([top, file], [file], [], [top, {**file, "path": "../f"}], [top, {"path": "f"}], [top, link, {"path": "f", "kind": "x", "mode": 0o777, "mtime_ns": 1}],
+                        [top, link, {**top, "path": "f"}], [top, {**link, "target": None}], [top, {**top, "path": 5}], [{**top, "mode": "7"}],
+                        [top, {**top, "path": "d", "size": 1}], [top, {**file, "size": 0}], [top, {**link, "target": "a\0b"}], [top, 123], [top, []], [top, {**top, "path": []}]):
+            with self.assertRaises(V.Damaged, msg=entries):
+                writer.publish(entries, about)
+        writer.put(good)
+        for wrong in ({"source": None}, {"label": 5}, {"exclude": [1]}, {"created": "yesterday"}, {"created": "0001-01-01T00:00:00+14:00"}):
+            with self.assertRaises(V.Damaged, msg=wrong):
+                writer.publish([top, file], about | wrong)
+        for wrong in ({"size": 2}, {"blocks": [V._hash(b"x")] * 2}, {"sha256": V._hash(b"y")}, {"size": None}):
+            with self.assertRaises(V.Damaged, msg=wrong):
+                writer.publish([top, {**file, **wrong}], about)
+        self.assertEqual(len(self.store.snapshots()), 1)
+        self.assertEqual(writer.publish([top, file], about).files, 1)
+        writer.publish([top, file], about | {"created": "2020-01-01T00:00:00"})
+        self.assertEqual(len(self.store.verify()), 3)
 
-class Torn:
-    """A disk that drops a byte."""
+    def tar(self, files):
+        made = io.BytesIO()
+        with V.tarfile.open(fileobj=made, mode="w") as tar:
+            for name, data in files.items():
+                info = V.tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return made.getvalue()
 
-    def __init__(self, f):
-        self.f = f
-
-    def write(self, data):
-        self.f.write(data[:-1])
-        return len(data)
-
-    def flush(self):
-        self.f.flush()
+    def test_what_nobody_may_read_comes_back_too(self):
+        """Such as /etc/shadow, in a snapshot that root made."""
+        writer = V._Writer(self.store, 0)
+        writer.put(V._make_pack({V._hash(b"x"): b"x"}, 1))
+        top = {"path": ".", "kind": "dir", "mode": 0o755, "mtime_ns": 10**18}
+        file = {"path": "d/f", "kind": "file", "mode": 0, "mtime_ns": 10**18, "size": 1, "sha256": V._hash(b"x")}
+        writer.publish([top, {**top, "path": "d", "mode": 0}, file], {"label": "", "source": "/etc", "exclude": [], "created": None})
+        self.assertEqual(self.store.restore("latest", self.top / "out").inexact, ())
+        self.assertEqual(os.lstat(self.top / "out/d").st_mode & 0o777, 0)
+        (self.top / "out/d").chmod(0o700)
+        self.assertEqual((os.lstat(self.top / "out/d/f").st_mode & 0o777, os.lstat(self.top / "out/d").st_mtime_ns), (0, 10**18))
 
 
 class ALivingSource(Case):
@@ -393,20 +501,19 @@ class ALivingSource(Case):
         def folder(p): p.mkdir(), (p / "in").write_bytes(b"in")
         def link(p): p.symlink_to("b")
         def pipe(p): os.mkfifo(p)
-        for name, become, moment in ((n, f, m) for n, f in (("folder", folder), ("link", link), ("pipe", pipe)) for m in ("_capture", "_pack")):
+        for name, become, moment in ((n, f, m) for n, f in (("folder", folder), ("link", link), ("pipe", pipe)) for m in ("_capture", "_pack_files")):
             with self.subTest(becomes=name, before=moment):
                 shutil.rmtree(self.tree)
                 a = self.write("a", os.urandom(50))
                 self.write("b", b"other")
-                owner = V if moment == "_capture" else V.Store
-                real, done = getattr(owner, moment), []
+                real, done = getattr(V, moment), []
 
                 def then(*args):
                     if not done:
                         done.append(a.unlink())
                         become(a)
                     return real(*args)
-                with mock.patch.object(owner, moment, then):
+                with mock.patch.object(V, moment, then):
                     if name == "pipe":
                         with self.assertRaisesRegex(V.VarviteError, "pipe"):
                             self.store.create(self.tree)
@@ -434,19 +541,19 @@ class ALivingSource(Case):
 
     def test_what_is_renamed_meanwhile_is_still_in_the_snapshot(self):
         for old, new in (("sub/x", "sub/y"), ("sub", "a sub"), ("sub", "z sub"), ("sub/x", "sub/a/b/x")):
-            for owner, moment in ((V, "_capture"), (V.Store, "_pack")):
+            for moment in ("_capture", "_pack_files"):
                 with self.subTest(old=old, new=new, before=moment):
                     shutil.rmtree(self.tree)
                     for name in ("sub/w", "sub/x", "m"):
                         self.write(name, os.urandom(50))
-                    real, done = getattr(owner, moment), []
+                    real, done = getattr(V, moment), []
 
                     def then(*args, **more):
                         if not done:
                             (self.tree / new).parent.mkdir(parents=True, exist_ok=True)
                             done.append((self.tree / old).rename(self.tree / new))
                         return real(*args, **more)
-                    with mock.patch.object(owner, moment, then):
+                    with mock.patch.object(V, moment, then):
                         snap = self.store.create(self.tree)
                     held = {e["sha256"] for e in snap.entries().values() if e["kind"] == "file"}
                     self.assertEqual(held, {hashlib.sha256(p.read_bytes()).hexdigest() for p in self.tree.rglob("*") if p.is_file()})
@@ -454,7 +561,7 @@ class ALivingSource(Case):
 
     def test_a_log_that_is_rotated_before_it_is_stored(self):
         self.write("sub/log", b"what happened"), self.write("sub/other", b"1")
-        real, done, reads = V.Store._pack, [], []
+        real, done, reads = V._pack_files, [], []
 
         def then(*args):
             if not done:
@@ -462,7 +569,7 @@ class ALivingSource(Case):
                 self.write("sub/log", b"")
             return real(*args)
         capture = V._capture
-        with mock.patch.object(V.Store, "_pack", then), mock.patch.object(V, "_capture", lambda name, *a: (reads.append(name), capture(name, *a))[1]):
+        with mock.patch.object(V, "_pack_files", then), mock.patch.object(V, "_capture", lambda name, *a: (reads.append(name), capture(name, *a))[1]):
             snap = self.store.create(self.tree)
         self.store.restore(snap.id, self.top / "out")
         self.assertEqual({p.name: p.read_bytes() for p in (self.top / "out/sub").iterdir()}, {"log": b"", "last": b"what happened", "other": b"1"})
@@ -595,6 +702,256 @@ class Interrupted(Case):
         self.assertEqual((len(self.store.verify()), len(self.packs())), (4, 1))
 
 
+class FromCommand(Case):
+    def run_(self, code, name="out.txt", **more):
+        return self.store.create_from([sys.executable, "-c", code], name, **more)
+
+    def test_the_output_becomes_a_file(self):
+        for code, wanted in (("print('hello')", b"hello\n"), ("pass", b""), ("import sys; sys.stdout.buffer.write(bytes(range(256))*80000)", bytes(range(256)) * 80_000)):
+            snap = self.run_(code, label="x")
+            self.assertEqual((snap.files, snap.bytes, snap.label, str(snap.source)), (1, len(wanted), "x", sys.executable))
+            self.store.restore(snap.id, self.top / f"out{len(wanted)}")
+            self.assertEqual((self.top / f"out{len(wanted)}/out.txt").read_bytes(), wanted)
+        self.assertEqual(self.run_(code).new_bytes, 0)
+
+    def test_a_command_that_fails_leaves_no_snapshot(self):
+        with self.assertRaisesRegex(V.VarviteError, "exit code 3"):
+            self.run_("print('half of it', flush=True); raise SystemExit(3)")
+        with self.assertRaises(FileNotFoundError):
+            self.store.create_from(["no such program"], "x")
+        for name in ("", ".", "..", "a/b", "/x"):
+            with self.assertRaises(ValueError):
+                self.run_("print(1)", name)
+        self.assertEqual(self.snapshots(), [])
+
+    def test_the_arguments_are_not_recorded(self):
+        snap = self.run_("'a password'")
+        self.assertNotIn("password", repr(snap) + repr(snap.entries()))
+
+    def test_others_can_write_while_it_waits_for_the_command(self):
+        self.write("a", b"1")
+        go = self.top / "go"
+        slow = threading.Thread(target=self.run_, args=(f"import os,time\nwhile not os.path.exists({str(go)!r}): time.sleep(.01)",))
+        slow.start()
+        try:
+            self.store.create(self.tree, wait=5)
+        finally:
+            go.touch()
+            slow.join()
+        self.assertEqual(len(self.snapshots()), 2)
+
+    def snapshots(self):
+        return V.Store(self.top / "store").snapshots()
+
+
+SSH = """#!/bin/sh
+# Stands in for ssh: runs the command here. Settings: what the shell there prints first, and after how many bytes the line breaks.
+for command; do :; done
+printf '%b' "$NOISE"
+[ -n "$INSTEAD" ] && command=$INSTEAD
+if [ -n "$BREAKS" ]; then "$PASS_ON" "$BREAKS" | sh -c "exec $command" 2>/dev/null; else exec sh -c "exec $command"; fi
+"""
+PASS_ON = f"""#!{sys.executable}
+import os, sys
+left = int(sys.argv[1])
+while left and (data := os.read(0, min(left, 65536))):
+    left -= os.write(1, data)
+"""
+
+
+class Far:
+    """The same tests, with the store behind a line to another machine."""
+
+    def setUp(self):
+        super().setUp()
+        (self.top / "bin").mkdir()
+        for name, script in (("ssh", SSH), ("pass-on", PASS_ON)):
+            (self.top / "bin" / name).write_text(script)
+            (self.top / "bin" / name).chmod(0o755)
+        path = mock.patch.dict(os.environ, PATH=f"{self.top / 'bin'}:{os.environ['PATH']}", PASS_ON=str(self.top / "bin/pass-on"))
+        path.start()
+        self.addCleanup(path.stop)
+        self.here = V.Store(self.top / "store")
+        self.store = V.Remote(f"there:{self.top / 'store'}", python=sys.executable)
+        self.store.packs, self.store.manifests = self.here.packs, self.here.manifests
+
+
+class RoundTripFar(Far, RoundTrip):
+    pass
+
+
+class FromCommandFar(Far, FromCommand):
+    pass
+
+
+class OnlyWhatIsNewFar(Far, OnlyWhatIsNew):
+    test_a_pack_counts_what_small_pieces_take_beside_their_bytes = None  # looks inside a pack, which is made the same way
+
+
+class OtherMachine(Far, Case):
+    def test_a_line_that_breaks_anywhere(self):
+        self.write("a", random.Random(1).randbytes(100_000)), self.write("b", b"2")
+        said, real = [], V._Line._say
+        with mock.patch.object(V._Line, "_say", lambda line, about, data=b"": (said.append(len(V._lines(about)) + len(data)), real(line, about, data))[1]):
+            self.store.create(self.tree)
+        ends = [sum(said[:n]) for n in range(1, len(said) + 1)]  # after each thing that was said; the last asks to make the snapshot
+        for limit in sorted({0, 9, 5_000, ends[-1] - 1, *ends[:-1], *(end + 30 for end in ends[:-1]), ends[-2] - 50_000}):
+            with self.subTest(limit=limit), mock.patch.dict(os.environ, BREAKS=str(limit)):
+                shutil.rmtree(self.here.root, ignore_errors=True)
+                with self.assertRaises(V.VarviteError):
+                    self.store.create(self.tree)
+                if self.here.root.exists():
+                    with self.here._writing(5):  # when what still runs there has finished
+                        self.assertEqual((self.here.verify(), list(self.here._tmp.iterdir())), ([], []))
+
+    def test_what_arrived_before_a_break_is_not_sent_again(self):
+        for n in range(5):
+            self.write(f"f{n}", random.Random(n).randbytes(300_000))
+        tries = 0
+        with mock.patch.object(V, "PACK", 310_000), mock.patch.dict(os.environ, BREAKS=str(len((HERE / "varvite.py").read_bytes()) + 700_000)):
+            while not self.here.root.exists() or not self.here.snapshots():
+                before, tries = len(self.packs_()) if tries else 0, tries + 1
+                with V.contextlib.suppress(V.VarviteError):
+                    self.store.create(self.tree)
+                self.assertEqual(len(self.packs_()), min(before + 2, 5))
+        self.assertEqual((tries, len(self.here.verify())), (3, 1))
+
+    def packs_(self):
+        return list(self.here.packs.iterdir())
+
+    def test_a_line_that_breaks_while_the_snapshot_is_made(self):
+        self.write("a", b"1")
+        real = V._Line.call
+
+        def call(line, name, *args, **more):
+            if name == "publish":
+                line.ssh.kill()
+                line.ssh.wait()
+            return real(line, name, *args, **more)
+        with mock.patch.object(V._Line, "call", call), self.assertRaisesRegex(V.VarviteError, "see whether it exists"):
+            self.store.create(self.tree)
+
+    def test_a_line_that_breaks_in_the_middle_of_an_answer(self):
+        self.write("a", b"1")
+        for half in ('{\\"si', '{\\"size\\": 7}\\nabc', '{\\"size\\": -1}\\n', '[]\\n', ''):
+            with mock.patch.dict(os.environ, INSTEAD=f"printf 'varvite receives 1\\n{half}'"), self.assertRaisesRegex(V.VarviteError, "broke", msg=half):
+                self.store.create(self.tree)
+
+    def test_what_makes_no_sense_ends_the_conversation(self):
+        for said in (b"nonsense\n", b'{"call":"put","size":-1}\n', b'{"call":"put","size":99999999999}\n', b'{"call":"put","size":5}\nab', b"[]\n"):
+            done = subprocess.run([sys.executable, HERE / "varvite.py", "receive", self.top / "store"], input=said, capture_output=True, timeout=20)
+            self.assertEqual((done.returncode, done.stdout), (0, b"\nvarvite receives 1\n"), done.stderr)
+
+    def test_a_machine_that_answers_with_another_snapshot(self):
+        self.write("a", b"1")
+        first, second = self.store.create(self.tree), self.store.create(self.tree)
+        real = V._Line.call
+        with mock.patch.object(V._Line, "call", lambda line, asked, *a, **k: real(line, asked, *a, **({"id": second.id} if asked == "get" else k))):
+            with self.assertRaisesRegex(V.VarviteError, "when asked for"):
+                self.store.restore(first.id, self.top / "out")
+            self.store.restore(second.id[:-2], self.top / "out")
+
+    def test_a_store_with_an_unusual_name(self):
+        self.write("a", b"1")
+        for name in ("a:b", "-x", "it's \"here\" $HOME", "naïve ☕"):
+            with V.contextlib.chdir(self.top):  # where ssh would start
+                V.Remote(f"there:{name}", python=sys.executable).create(self.tree)
+            self.assertEqual(len(V.Store(f"{self.top}/{name}").verify()), 1)
+
+    def test_a_stray_file_on_the_other_machine_is_not_run(self):
+        self.write("a", b"1")
+        for name in ("json", "random", "copy", "varvite"):
+            (self.top / f"{name}.py").write_text("raise SystemExit('stray')")
+        with V.contextlib.chdir(self.top):  # where ssh would start
+            self.assertEqual(self.store.create(self.tree).files, 1)
+
+    def test_a_shell_that_talks(self):
+        self.write("a", b"1")
+        with mock.patch.dict(os.environ, NOISE="Welcome to this machine!\\n\\nYou have mail. varvite wants "):
+            self.assertEqual(self.store.create(self.tree).files, 1)
+        with mock.patch.dict(os.environ, NOISE="x" * 70_000), self.assertRaisesRegex(V.VarviteError, "did not answer"):
+            self.store.snapshots()
+
+    def test_an_old_python_is_named(self):
+        with mock.patch.dict(os.environ, INSTEAD="echo varvite wants its code 3 9"), self.assertRaisesRegex(V.VarviteError, "there has Python 3.9.*--python"):
+            self.store.snapshots()
+        with mock.patch.dict(os.environ, INSTEAD="echo varvite receives 99"), self.assertRaisesRegex(V.VarviteError, "another version"):
+            self.store.snapshots()
+
+    def test_a_key_that_may_only_add(self):
+        """With `varvite receive STORE` as the only command of a key, its holder can add snapshots, and neither read nor remove any."""
+        self.write("a", b"1")
+        with mock.patch.dict(os.environ, INSTEAD=f"'{sys.executable}' '{HERE / 'varvite.py'}' receive '{self.top / 'store'}'"):
+            other = V.Remote("there:/somewhere/else", python="whatever")
+            self.assertEqual(other.create(self.tree).files, 1)
+            self.assertGreater(other.create(self.tree, created=V.datetime.datetime(2020, 1, 1)).created.year, 2020)
+            for reading in (other.snapshots, other.verify, lambda: other.get("latest"), lambda: other.restore("latest", self.top / "out")):
+                with self.assertRaisesRegex(V.VarviteError, "does not answer"):
+                    reading()
+        self.assertEqual(len(self.here.verify()), 2)
+        self.assertEqual({p.name for p in self.top.iterdir()}, {"tree", "store", "bin"})
+
+    def test_reading_from_there(self):
+        self.write("a", b"1"), self.write("sub/b", b"2")
+        first = self.store.create(self.tree, label="one")
+        self.write("a", b"3")
+        second = self.store.create(self.tree)
+        self.assertEqual([(s.id, s.label, s.created, s.source, s.files, s.bytes) for s in self.store.snapshots()],
+                         [(s.id, s.label, s.created, s.source, s.files, s.bytes) for s in self.here.snapshots()])
+        self.assertEqual([s.id for s in self.store.verify()], [first.id, second.id])
+        self.assertEqual((self.store.get("latest").id, self.store.get(first.id[:-1]).label), (second.id, "one"))
+        public = lambda c: {name for name in dir(c) if not name.startswith("_")}
+        self.assertEqual(public(V.Remote), public(V.Store))
+        self.assertEqual([s.id for s in self.store.verify(first.id)], [first.id])
+        self.assertTrue(second.covers(self.tree / "a"))
+        self.store.restore(first.id, self.top / "part", only=iter(["sub"]))
+        self.assertEqual([str(p.relative_to(self.top / "part")) for p in sorted((self.top / "part").rglob("*"))], ["sub", "sub/b"])
+        with self.assertRaises(V.NotFound):
+            self.store.restore("nope", self.top / "out")
+        with self.assertRaises(FileExistsError):
+            self.store.restore("latest", self.tree)
+        self.spoil(max(self.packs_(), key=lambda p: p.stat().st_size))
+        with self.assertRaises(V.Damaged):
+            self.store.verify()
+        with self.assertRaises(V.Damaged):
+            self.store.restore(first.id, self.top / "out")
+        self.assertEqual({p.name for p in self.top.iterdir()}, {"tree", "store", "bin", "part"})
+
+    def test_a_machine_that_answers_with_a_path(self):
+        """The other machine names the files that are copied here. It must not choose where they go, nor pass one for another."""
+        self.write("a", b"1")
+        self.store.create(self.tree)
+        real = V._Line.call
+        for call in ("get", "packs"):
+            answer = json.dumps(["../../tree/stolen", V._to_send(self.here.get("latest"))] if call == "get" else ["../../tree/stolen"])
+            with mock.patch.object(V._Line, "call", lambda line, asked, *a, **k: answer if asked == call else b"x" if asked == "file" and "stolen" in k["name"] else real(line, asked, *a, **k)):
+                with self.assertRaisesRegex(V.VarviteError, "no store has|when asked for"):
+                    self.store.restore("latest", self.top / "out")
+        self.assertEqual({p.name for p in self.tree.iterdir()}, {"a"})
+
+    def test_places(self):
+        for place, host, root in (("h:s", "h", "s"), ("me@h.example:/a b/c:d", "me@h.example", "/a b/c:d"), ("[::1]:~/s", "::1", "~/s"), ("me@[fe80::1%en0]:s", "me@fe80::1%en0", "s")):
+            far = V.Remote(place)
+            self.assertEqual((far.host, far.root), (host, root))
+        for place in ("s", "./a:b", "/a:b", ":s", "h:"):
+            self.assertFalse(V.PLACE.fullmatch(place))
+            self.assertRaises(ValueError, V.Remote, place)
+
+    def test_command_line(self):
+        self.write("a", b"1")
+        run = lambda *a: subprocess.run([sys.executable, HERE / "varvite.py", *map(str, a)], capture_output=True, text=True)
+        there = (f"there:{self.top / 'store'}", "--python", sys.executable)
+        self.assertIn("Read back and verified", run("send", *there, self.tree, "--label", "hi").stdout)
+        done = run("send", *there, "--from-command", "dump", "--", sys.executable, "-c", "print('x' * 99)")
+        self.assertIn("1 files  100 bytes", done.stdout, done.stderr)
+        self.assertIn("(hi)", run("list", *there).stdout)
+        self.assertIn("2 snapshots verified", run("verify", *there).stdout)
+        self.assertEqual(run("restore", *there, "latest", self.top / "out").returncode, 0)
+        self.assertEqual((self.top / "out/dump").read_text(), "x" * 99 + "\n")
+        self.assertEqual(run("send", *there, "--from-command", "x", "--", "false").returncode, 1)
+        self.assertEqual(run("send", *there, self.tree, self.tree).returncode, 2)
+
+
 class TheRest(Case):
     def test_finding_a_snapshot(self):
         self.write("a", b"1")
@@ -642,11 +999,14 @@ class TheRest(Case):
         self.write("b", b"2", 1_600_000_000_000_000_000).chmod(0o700)
         os.utime(self.tree, ns=(10**18, 10**18))
         snap, real = self.store.create(self.tree), V._dress
-        coarse = lambda path, e: real(path, {**e, "mode": 0o700, "mtime_ns": e["mtime_ns"] // 2 // 10**9 * 2 * 10**9})
+        coarse = lambda path, e, besides=0: real(path, {**e, "mode": 0o700, "mtime_ns": e["mtime_ns"] // 2 // 10**9 * 2 * 10**9})
 
-        def macos(path, e):
+        def macos(path, e, besides=0):
             coarse(path, e)
+            s = path.stat()
+            exact = (s.st_mode & 0o777, s.st_mtime_ns) == (e["mode"] | besides, e["mtime_ns"])
             (path.parent / f"._{path.name}").write_bytes(b"what macOS adds on such a disk")
+            return exact
         with mock.patch.object(V, "_dress", macos):
             self.assertEqual(self.store.restore(snap.id, self.top / "out").inexact, (".", "a") if self.tree.stat().st_mode & 0o777 != 0o700 else ("a",))
         self.assertEqual((self.top / "out/a").read_bytes(), b"1")
@@ -677,6 +1037,29 @@ class TheRest(Case):
         self.store.create(self.tree)
         for p in [self.store.root, *self.store.root.rglob("*")]:
             self.assertEqual(p.stat().st_mode & 0o077, 0, p)
+
+    def test_large_files_of_both_formats_come_back(self):
+        """format-1-large/ was written by the first version, which cut every 8 MB, and format-2/ by the first that cuts by contents."""
+        for name, format, size, end in (("format-1-large", 1, 16_778_216, b"b" + b"c" * 1000), ("format-2", 2, 11_496_000, b"\n")):
+            old = V.Store(HERE / name)
+            [snap] = old.verify()
+            self.assertEqual(V._read_manifest(snap.manifest)[0]["format"], format)
+            self.assertGreater(len(snap.entries()["large"]["blocks"]), 1)
+            old.restore(snap.id, self.top / name)
+            data = (self.top / name / "large").read_bytes()
+            self.assertEqual((len(data), hashlib.sha256(data).hexdigest(), data.endswith(end)), (size, snap.entries()["large"]["sha256"], True))
+            shutil.copytree(HERE / name, self.top / f"{name} store")
+            more = V.Store(self.top / f"{name} store")
+            again = more.create(self.top / name)
+            self.assertEqual(len(more.verify()), 2)
+            if format == 2:
+                self.assertEqual(again.new_bytes, 0)
+
+    def test_a_store_without_large_files_stays_readable_by_the_first_version(self):
+        self.write("a", bytes(V.BLOCK))
+        self.assertEqual(V._read_manifest(self.store.create(self.tree).manifest)[0]["format"], 1)
+        self.write("a", bytes(V.BLOCK + 1))
+        self.assertEqual(V._read_manifest(self.store.create(self.tree).manifest)[0]["format"], 2)
 
     def test_a_store_written_by_the_first_version_still_works(self):
         """format-1/ was written once and is never regenerated: every later version must read it."""

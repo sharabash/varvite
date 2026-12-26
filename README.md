@@ -1,6 +1,6 @@
 # Varvite
 
-Incremental, deduplicated, verified snapshots of a folder. One Python file, standard library only.
+Incremental, deduplicated, verified snapshots of a folder, on this machine or over ssh. One Python file, standard library only.
 
 A varve is the layer of sediment a lake lays down in one year. Varvite is the rock a stack of them becomes. Each layer holds
 only what is new, and together they keep the whole record.
@@ -12,6 +12,15 @@ python3 varvite.py verify  ~/backups/runs                      # or one snapshot
 python3 varvite.py restore ~/backups/runs latest ~/restored    # a new folder; add --only PATH for a part
 ```
 
+Any store can be on another machine, as `HOST:STORE`. Nothing is kept here, and only what that store lacks is sent. (As with
+`rsync`, a colon before the first slash means another machine. Write `./a:b` for a folder here with such a name.)
+
+```sh
+python3 varvite.py send    server:backups/runs ~/experiments/run-42                    # `send` is another word for `create`
+python3 varvite.py send    server:backups/db --from-command mydb.sql -- pg_dump mydb   # what a command prints, as one file
+python3 varvite.py restore server:backups/db latest ~/restored
+```
+
 ```python
 import varvite
 
@@ -20,6 +29,9 @@ snap = store.create("~/experiments/run-42", label="before cleaning", exclude=["c
 if snap.covers(path):        # the bytes at path right now are in the snapshot, so replacing them loses nothing
     ...
 store.snapshots(); store.verify(snap.id); store.restore(snap.id, "~/restored", only=["results"])
+
+there = varvite.Remote("server:backups/db")      # has the same methods
+there.create_from(["pg_dump", "mydb"], "mydb.sql")
 ```
 
 It needs Python 3.14 or newer, on macOS or Linux.
@@ -33,7 +45,31 @@ snapshot takes 1.1 MB and later ones about 0.2 MB. Compressing the same files on
 Nothing in a store needs Varvite to be read: packs are tar files, snapshots are lists of JSON lines, both compressed with zstd,
 and every file is named by the SHA-256 of its own bytes. Each store carries a README.txt that says how.
 
-Use [restic](https://restic.net) or [Borg](https://www.borgbackup.org) for encryption, remote storage, or removing old snapshots.
+Use [restic](https://restic.net) or [Borg](https://www.borgbackup.org) for encryption, cloud storage, or removing old snapshots.
+
+## Another machine
+
+It has to let you in with ssh and have Python 3.14 or newer. Varvite need not be installed there: it sends itself along each time.
+If Python has another name there, say so: `--python python3.14`, or `--python "uv run --no-project --python 3.14 python"`.
+
+- **The other machine checks everything itself,** with the same code as a local store: each pack is read back from its disk and every
+  piece compared with its SHA-256 before it counts. Its clock dates the snapshot.
+- **If the line breaks, there is no snapshot.** Run the same command again: every pack that had arrived whole is found and not sent
+  again. Only when it breaks at the very last step can Varvite not know, and then it says so.
+- **A command that fails leaves no snapshot,** even if it printed something first. In a pipeline the shell reports only the last
+  command, so use `bash -o pipefail -c "..."`. Its arguments are not recorded, since they may hold a password; its name is.
+- **Do not compress what you send.** Varvite does that. In a dump that is already compressed, one new row changes everything after it.
+  Newer versions of `pg_dump` write a random key into each dump; with `--restrict-key=any` two dumps of the same data are the same.
+- `list` and `verify` run on the other machine. `restore` first copies the packs it needs next to the destination.
+- What a failed run had sent stays in the store, unused, until a later run needs it.
+
+A key can be limited to adding, so that whoever takes over the sending machine can neither read nor remove its backups, nor date
+a new one. They can still fill the disk, and find out whether the store holds a file they already have. Put `varvite.py` on the
+server and this in `~/.ssh/authorized_keys` there:
+
+```
+restrict,command="python3 varvite.py receive backups/db" ssh-ed25519 AAAA...
+```
 
 ## What it promises
 
@@ -49,8 +85,8 @@ Use [restic](https://restic.net) or [Borg](https://www.borgbackup.org) for encry
 - **`restore` never overwrites.** It writes a new folder, compares all of it with the snapshot, and only then gives it its name.
   Every file is written in full and shares nothing with any other. Contents must match exactly. On a disk that cannot hold the
   exact permissions, times or spelling of names, such as a USB stick, it restores the contents and names the paths that are not exact.
-- **`verify` unpacks everything** in the store, or all that one snapshot needs, and checks each piece. The order of the pieces of a file over 8 MB is protected
-  by the hash of the snapshot itself, and `restore` also checks the hash of the whole file.
+- **`verify` unpacks everything** in the store, or all that one snapshot needs, and checks each piece. The order of the pieces of
+  a large file is protected by the hash of the snapshot itself, and `restore` also checks the hash of the whole file.
 
 It keeps folders, empty ones too, files, links as links, permissions and modification times. It does **not** keep owners, extended
 attributes, access lists, creation times or hard links (each name becomes its own file). A device, socket or pipe is an error,
@@ -58,13 +94,20 @@ not a gap. A store is not encrypted; only its owner can read it.
 
 ## Size
 
-Files are kept in pieces of 8 MB, so a change inside a large file stores one piece. Data inserted in the middle moves every later
-piece, and they are stored again. Memory holds one pack while it is made, about 350 MB in all, and the list of paths, about 2 GB
-for a million files.
+A file over 8 MB is cut into pieces of about 2 MB. Where it is cut depends on the bytes just before the cut, so when something is
+added or removed, the cuts after it fall where they fell before, and only the pieces around the change are new. In a 400 MB database
+dump, one row added near the beginning took 0.3 MB. Cutting runs at about 300 MB/s, and compressing what is new at 40 MB/s or more.
+
+The first version cut every 8 MB. Its stores work as they are, but files over 8 MB in them are stored once more by the first new
+snapshot. Once a store holds a snapshot with such a file made by this version, the first version can only restore its own older
+snapshots from it, by id.
+
+Memory holds one pack while it is made, 450 to 800 MB in all, and the list of paths, about 2 GB for a million files.
 Nothing is ever removed from a store. Folders can be nested as deep as the system lets a program have files open, 256 on a Mac.
 
 ## Tests and licence
 
-Tests: `python3 -m unittest`, in this folder. `format-1/` is a store written by the first version; every later version must read it.
+Tests: `python3 -m unittest`, in this folder. The folders `format-...` are stores written by earlier versions; every
+later version must read them.
 
-MIT licence, see [LICENSE](LICENSE). What may come next is in [ROADMAP.md](ROADMAP.md).
+MIT licence, see [LICENSE](LICENSE).

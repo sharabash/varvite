@@ -5,6 +5,7 @@
     snap = store.create("~/experiments/run-42", label="before cleaning")   # returns only after reading the backup back
     store.verify(snap.id)
     store.restore(snap.id, "~/restored/run-42")                            # a new folder; never overwrites
+    varvite.Remote("host:backups/run-data").create("~/experiments/run-42") # the same, over ssh
 
 A varve is the layer of sediment a lake lays down in one year; varvite is the rock a stack of them becomes. Here each layer
 holds only what is new, and together they keep the whole record. README.md describes the format, what is guaranteed and what is not kept.
@@ -16,10 +17,13 @@ import errno
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
+import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -35,10 +39,10 @@ try:
 except ImportError:
     raise ImportError("Varvite needs Python 3.14 or newer, which has Zstandard built in.") from None
 
-__all__ = ["Store", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy"]
+__all__ = ["Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy"]
 
-FORMAT = 1
-BLOCK = 8 << 20       # a file is kept in pieces of this size, so a change inside a large file stores one piece, not the file
+FORMAT = 2            # 2: a file in several pieces may be cut anywhere. 1: every 8 MB. A snapshot without such a file is still written as 1
+BLOCK = 8 << 20       # the largest piece. A file up to this size is one piece; a larger one is cut where its contents suggest it
 PACK = 128 << 20      # uncompressed size at which a pack is closed; a pack is in memory while it is made
 WINDOW = 27           # log2 of how far back zstd looks for repetition: a whole pack. This is where near-copies vanish.
 EXTRA = 1100          # what a piece takes in a pack besides its bytes, at most: its tar header, padding and line in the index
@@ -85,10 +89,10 @@ class Snapshot:
     id: str
     created: datetime.datetime
     label: str
-    source: Path
+    source: Path                   # the folder, or the program whose output it holds
     files: int
     bytes: int
-    manifest: Path
+    manifest: Path | None = None   # the file that lists its paths; None when it is on another machine
     new_bytes: int = 0             # set by create(): contents the store did not have yet
     stored_bytes: int = 0          # set by create(): what they and the list of paths take on disk
     damaged: tuple = ()            # set by create() and verify(): names of damaged packs in the store that this snapshot can do without
@@ -98,6 +102,8 @@ class Snapshot:
     def entries(self):
         """Path in the snapshot -> what is recorded about it."""
         if self._entries is None:
+            if self.manifest is None:
+                raise VarviteError("the paths of a snapshot on another machine are known only to the object that create() returned")
             object.__setattr__(self, "_entries", {e["path"]: e for e in _read_manifest(self.manifest)[1]})
         return self._entries
 
@@ -113,6 +119,45 @@ class Snapshot:
         if seen is None:
             return not os.path.lexists(path)
         return bool(entry) and entry["kind"] == "file" and entry["sha256"] == seen["sha256"]
+
+
+# --- cutting -----------------------------------------------------------------------------------------------------
+
+SMALLEST = 1 << 20    # no piece but the last is smaller. After that a cut comes about once in 1 MB, so pieces are 2 MB on average
+STRETCH = 64 << 10    # how much is searched for a cut at a time
+REACH = 128           # a mark depends on at most 110 bytes before it, so a stretch is searched together with this many
+MIX = bytes(sorted(range(256), key=lambda n: hashlib.sha256(bytes([n])).digest()))   # each byte value -> another, in no order
+MARKS = bytes(b"A"[0] if n < 4 else b"B"[0] if n < 6 else b"C"[0] if n < 8 else b"-"[0] for n in range(256))
+
+
+def _marks(data):
+    """A letter for every byte, decided by that byte and the hundred before it. "ABC" comes up once in 2**20 places.
+
+    The bytes become one very large integer. Each shift folds it over itself, so that every byte mixes with ones ever further back:
+    a rolling hash of all positions at once, in a dozen operations that run in C. A loop over the bytes would take fifty times as long."""
+    x = int.from_bytes(data.translate(MIX), "big")
+    for shift in (13, 27, 53, 109, 219, 443):
+        x ^= x >> shift
+    return x.to_bytes(len(data), "big").translate(MARKS)
+
+
+def _cut(f):
+    """The pieces of a stream. A cut depends only on the bytes just before it, so after a change the cuts soon fall where they did.
+
+    Changing anything here makes every large file count as new once. The tests hold on to where the cuts are."""
+    data = f.read(BLOCK + 1)
+    if len(data) <= BLOCK:
+        yield from [data] if data else []
+        return
+    while data:
+        end = min(len(data), BLOCK)
+        for start in range(SMALLEST, end, STRETCH):
+            found = _marks(data[start - REACH:min(start + STRETCH, end)]).find(b"ABC", REACH - 2)
+            if found >= 0:
+                end = start - REACH + found + 3
+                break
+        yield data[:end]
+        data = data[end:] + f.read(end)
 
 
 # --- files on disk ---------------------------------------------------------------------------------------------
@@ -197,23 +242,26 @@ def _open_regular(path, within=None):
     return None
 
 
-def _capture(path, rel, within=None):
-    """What a regular file holds, from one read during which it did not change. None when no regular file is there."""
+def _capture(path, rel, within=None, sizes=None):
+    """What a regular file holds, from one read during which it did not change. None when no regular file is there.
+
+    Its pieces are worked out only when `sizes` is given, where the length of each is noted."""
     for attempt in range(TRIES):
         if not (f := _open_regular(path, within)):
             return None
         with f:
             before = os.fstat(f.fileno())
             whole, blocks, size = hashlib.sha256(), [], 0
-            while data := f.read(BLOCK):
-                blocks.append(_hash(data))
+            for data in _cut(f) if sizes is not None else iter(lambda: f.read(BLOCK), b""):
                 size += len(data)
-                if before.st_size > BLOCK:
-                    whole.update(data)
+                whole.update(data)
+                if sizes is not None and before.st_size > BLOCK:
+                    blocks.append(_hash(data))
+                    sizes[blocks[-1]] = len(data)
             if _state(before) == _state(os.fstat(f.fileno())) and size == before.st_size:
                 entry = {"path": rel, "kind": "file", "mode": stat.S_IMODE(before.st_mode), "mtime_ns": before.st_mtime_ns, "size": size,
-                         "sha256": whole.hexdigest() if len(blocks) != 1 else blocks[0]}
-                return {**entry, "blocks": blocks} if len(blocks) > 1 else entry
+                         "sha256": whole.hexdigest()}
+                return {**entry, "blocks": blocks} if blocks else entry
         time.sleep(0.05 * (attempt + 1))
     raise SourceChanged(f"{rel or path} kept changing while it was read")
 
@@ -227,7 +275,16 @@ def _pieces(entry):
     return entry.get("blocks") or ([entry["sha256"]] if entry.get("size") else [])
 
 
-def _scan(path, rel=".", exclude=(), within=None):
+def _placed(entry, sizes):
+    """(piece, where in the file it starts, its length), for each piece of a file."""
+    at = 0
+    for piece in _pieces(entry):
+        size = sizes[piece] if "blocks" in entry else entry["size"]
+        yield piece, at, size
+        at += size
+
+
+def _scan(path, rel=".", exclude=(), within=None, sizes=None):
     """What is at a path, and everything below it, parents first. Links are recorded, never followed. Nothing there: an empty list."""
     for _ in range(TRIES):
         try:
@@ -236,14 +293,14 @@ def _scan(path, rel=".", exclude=(), within=None):
             return []
         try:
             if stat.S_ISDIR(s.st_mode):
-                if found := _scan_folder(path, rel, exclude, within):
+                if found := _scan_folder(path, rel, exclude, within, sizes):
                     return found
                 continue
             if stat.S_ISLNK(s.st_mode):
                 return [{"path": rel, "kind": "link", "target": os.readlink(path, dir_fd=within), "mtime_ns": s.st_mtime_ns}]
             if not stat.S_ISREG(s.st_mode):
                 raise VarviteError(f"{rel} is a device, socket or pipe, which a snapshot cannot hold")
-            if entry := _capture(path, rel, within):
+            if entry := _capture(path, rel, within, sizes):
                 return [entry]
         except OSError as problem:
             if problem.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EINVAL):
@@ -252,17 +309,17 @@ def _scan(path, rel=".", exclude=(), within=None):
     raise SourceChanged(f"{rel} kept changing its kind while it was read")
 
 
-def _scan_folder(path, rel, exclude, within):
+def _scan_folder(path, rel, exclude, within, sizes):
     """A folder and everything below it. An empty list when it was moved away while it was read."""
     with _folder(path, within) as here:
         s = os.fstat(here)
-        below = _scan_names(here, rel, exclude)
+        below = _scan_names(here, rel, exclude, sizes)
         if not os.path.samestat(s, os.stat(path, dir_fd=within, follow_symlinks=False)):
             return []
     return [{"path": rel, "kind": "dir", "mode": stat.S_IMODE(s.st_mode), "mtime_ns": s.st_mtime_ns}, *below]
 
 
-def _scan_names(here, rel, exclude, skip=lambda child: False):
+def _scan_names(here, rel, exclude, sizes, skip=lambda child: False):
     """Everything in an open folder, but for the paths to skip."""
     below = {}
     for attempt in range(TRIES):
@@ -271,7 +328,7 @@ def _scan_names(here, rel, exclude, skip=lambda child: False):
             child = name if rel == "." else f"{rel}/{name}"
             if name in below or skip(child) or any(PurePosixPath(child).full_match(pattern) for pattern in exclude):
                 continue
-            if found := _scan(name, child, exclude, here):
+            if found := _scan(name, child, exclude, here, sizes):
                 below[name] = found
             else:
                 gone = True
@@ -281,7 +338,7 @@ def _scan_names(here, rel, exclude, skip=lambda child: False):
     raise SourceChanged(f"the names in {rel} kept changing while it was read")
 
 
-def _scan_again(tree, changed, entries, exclude):
+def _scan_again(tree, changed, entries, exclude, sizes):
     """The entries, with the changed paths looked up again. The folder of each is listed again, since what was there may now have
     another name. What is known of the rest of that folder is not read again."""
     changed, fresh = set(changed), []
@@ -289,7 +346,7 @@ def _scan_again(tree, changed, entries, exclude):
         while True:
             try:
                 with _folder_below(tree, folder) as here:
-                    fresh += _scan_names(here, folder, exclude, skip=lambda child: child in entries and child not in changed)
+                    fresh += _scan_names(here, folder, exclude, sizes, skip=lambda child: child in entries and child not in changed)
                 break
             except OSError as problem:
                 if problem.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
@@ -309,7 +366,8 @@ def _covered(path, chosen):
 
 # --- packs and manifests -----------------------------------------------------------------------------------------
 
-BROKEN = (zstd.ZstdError, tarfile.TarError, EOFError, ValueError, KeyError, TypeError, AttributeError)
+OURS = "[!.]*"        # names that start with a dot are not: on some disks macOS puts a ._ file beside every file
+BROKEN = (zstd.ZstdError, tarfile.TarError, EOFError, ValueError, KeyError, TypeError, AttributeError, OverflowError)
 
 
 @contextlib.contextmanager
@@ -323,15 +381,23 @@ def _members(path):
     try:
         with _unpacked(path) as f, tarfile.open(fileobj=f, mode="r|") as tar:
             first = tar.next()
+            if first.name != "index.json" or first.size > PACK:
+                raise ValueError("it does not begin with an index")
             index = json.loads(tar.extractfile(first).read())["blocks"]
+            if any(type(size) is not int for size in index.values()):
+                raise ValueError("its index is not one")
             yield index
             left = dict(index)
             while member := tar.next():
+                if member.size > BLOCK:
+                    raise ValueError("a piece is too large")
                 data = tar.extractfile(member).read()
-                name = member.name.removeprefix("data/")
-                if _hash(data) != name or left.pop(name) != len(data):
-                    raise ValueError(f"piece {name[:12]} has other contents")
+                name = _hash(data)
+                if member.name != "data/" + name or left.pop(name) != len(data):
+                    raise ValueError(f"{member.name[:17]} has other contents")
                 yield name, data
+            while f.read(1 << 20):  # to the end, where zstd keeps a checksum
+                pass
             if left:
                 raise ValueError(f"{len(left)} pieces are missing")
     except BROKEN as problem:
@@ -351,13 +417,30 @@ def _read_manifest(path, header_only=False):
         raise Damaged(f"snapshot {path.name[:26]}: {problem}") from problem
 
 
+FACTS = {"dir": {"mode": int, "mtime_ns": int}, "file": {"mode": int, "mtime_ns": int, "size": int, "sha256": str},
+         "link": {"mtime_ns": int, "target": str}}     # what is recorded about each kind of path
+
+
+def _described(e):
+    """Whether an entry has the facts that its kind has and no others, and they could be true."""
+    facts = FACTS.get(e["kind"], {}) | {"path": str, "kind": str} | ({"blocks": list} if e["kind"] == "file" and "blocks" in e else {})
+    return (e.keys() == facts.keys() and all(type(e[k]) is kind for k, kind in facts.items()) and "\0" not in e.get("target", "")
+            and (e.get("size") != 0 or e["sha256"] == _hash(b"")))
+
+
 def _checked_paths(entries):
     """Refuse a list of paths that could write outside the folder being restored, or into a place it does not itself create."""
-    folders = set()
+    folders, seen = set(), set()
     for e in entries:
-        path, parent = e["path"], e["path"].rpartition("/")[0] or "."
-        if path != "." and (path.startswith("/") or "\0" in path or {"", ".", ".."} & set(path.split("/")) or parent not in folders):
+        try:
+            path, known = e["path"], _described(e) and e["path"] not in seen
+        except BROKEN:
+            path, known = e, False
+        if not known:
+            raise Damaged(f"the snapshot does not describe {path!r} as it should")
+        if path != "." and ("\0" in path or {"", ".", ".."} & set(path.split("/")) or (path.rpartition("/")[0] or ".") not in folders):
             raise Damaged(f"unsafe path in the snapshot: {path!r}")
+        seen.add(path)
         if e["kind"] == "dir":
             folders.add(path)
     if not folders:
@@ -365,50 +448,272 @@ def _checked_paths(entries):
     return entries
 
 
-class Store:
-    def __init__(self, root, *, level=10):
-        self.root = Path(os.path.realpath(Path(root).expanduser()))
-        self.packs, self.manifests, self._tmp = self.root / "packs", self.root / "snapshots", self.root / "tmp"
-        self.level = level
+class _Packs:
+    """The packs of a store: where each piece is, and which packs are sound. Each is checked once, when it is first needed."""
 
-    # writing
+    def __init__(self, folder, check):
+        self.check, self.where, self.damaged, self._sound = check, defaultdict(list), {}, {}
+        for path in sorted(folder.glob(OURS + ".tar.zst")):
+            pieces = _members(path)
+            try:
+                self.add(path, next(pieces))
+            except Damaged:
+                self.damaged[path.name] = f"pack {path.name[:12]} cannot be read"
+            finally:
+                pieces.close()
+
+    def add(self, path, index):
+        for piece, size in index.items():
+            self.where[piece].append((path, size))
+
+    def sound(self, path):
+        if path not in self._sound:
+            try:
+                self.check(path)
+                self._sound[path] = True
+            except Damaged as problem:
+                self.damaged[path.name] = str(problem)
+                self._sound[path] = False
+        return self._sound[path]
+
+    def find(self, piece):
+        """(a sound pack that holds the piece, the length of the piece), or None."""
+        return next(((path, size) for path, size in self.where.get(piece, ()) if self.sound(path)), None)
+
+
+def _unchanged(path):
+    """The name of a pack is the hash of its bytes, and those bytes were unpacked and checked before the pack got its name. The same
+    bytes unpack to the same pieces, so hashing the pack again proves them, without unpacking."""
+    if not _named_by_contents(path):
+        raise Damaged(f"pack {path.name[:12]} has changed since it was written")
+
+
+def _unpacks(path):
+    _unchanged(path)
+    for _ in _members(path):
+        pass
+
+
+class _Packer:
+    """Gathers the pieces a store lacks and gives them to its writer, a pack at a time."""
+
+    def __init__(self, writer, level):
+        self.writer, self.level, self.known, self.batch, self.filled = writer, level, set(), {}, 0
+        self.new_bytes = self.stored_bytes = 0
+
+    def lacking(self, pieces):
+        """Which of these pieces the store does not have, and has not been given."""
+        asked = [piece for piece in dict.fromkeys(pieces) if piece not in self.known and piece not in self.batch]
+        held = self.writer.held(asked) if asked else set()
+        self.known |= held
+        return [piece for piece in asked if piece not in held]
+
+    def add(self, piece, data):
+        if self.filled + len(data) + EXTRA > PACK:
+            self.flush()
+        self.batch[piece] = data
+        self.filled += len(data) + EXTRA
+
+    def flush(self):
+        if self.batch:
+            pack = _make_pack(self.batch, self.level)
+            self.known |= self.batch.keys()
+            self.new_bytes += sum(map(len, self.batch.values()))
+            self.stored_bytes += len(pack)
+            self.batch, self.filled = {}, 0  # before the pack is written and read back, which takes memory of its own
+            self.writer.put(pack)
+
+
+def _make_pack(batch, level):
+    index = {"format": 1, "blocks": {piece: len(data) for piece, data in batch.items()}}
+    pack = io.BytesIO()
+    with _compressing(pack, level) as z, tarfile.open(fileobj=z, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
+        for name, data in [("index.json", json.dumps(index).encode()), *(("data/" + piece, data) for piece, data in batch.items())]:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o600
+            tar.addfile(info, io.BytesIO(data))
+    return pack.getvalue()
+
+
+def _compressing(f, level):
+    p = zstd.CompressionParameter
+    return zstd.ZstdFile(f, "wb", options={p.compression_level: level, p.window_log: WINDOW, p.enable_long_distance_matching: 1, p.checksum_flag: 1})
+
+
+def _lines(*lines):
+    return b"".join(json.dumps(line, separators=(",", ":")).encode() + b"\n" for line in lines)
+
+
+# --- stores ------------------------------------------------------------------------------------------------------
+
+class _Target:
+    """Taking a snapshot, wherever the store is. A store lends it a writer, which answers three calls:
+
+    held(pieces)   which of these pieces the store has, in packs whose bytes it has just checked
+    put(pack)      keep a pack. Returns once the pack has been read back from the disk and every piece in it checked
+    publish(...)   make the snapshot, if every piece it needs was confirmed by one of the other two
+    """
+    level = 10
 
     def create(self, tree, *, label="", exclude=(), created=None, wait=60):
         """Take a snapshot of a folder. Returns once every piece it needs has been read back from the disk and checked.
 
         Each file is captured whole, at one moment; different files may be captured at different moments. `exclude` leaves out
         paths that match a pattern such as "cache" or "**/*.tmp", and the snapshot records the patterns. `created` dates an
-        older backup that is being brought in. Waits up to `wait` seconds for another writer.
+        older backup that is being brought in. Waits up to `wait` seconds when another process is writing to the store.
         """
         tree, exclude = Path(tree).expanduser().resolve(strict=True), _listed(exclude)
         if not tree.is_dir():
             raise NotADirectoryError(tree)
-        if self.root == tree or tree in self.root.parents or self.root in tree.parents:
-            raise ValueError("The store and the folder it backs up must not contain each other")
-        with self._writing(wait):
-            entries = {e["path"]: e for e in _scan(tree, exclude=exclude)}
+        self._refuse(tree)
+        with self._writer(wait) as writer:
+            packer, sizes = _Packer(writer, self.level), {}
+            entries = {e["path"]: e for e in _scan(tree, exclude=exclude, sizes=sizes)}
             if not entries or entries["."]["kind"] != "dir":
                 raise SourceChanged(f"{tree} is gone, or is no longer a folder")
-            sound, damaged = self._sound_packs({p for e in entries.values() for p in _pieces(e)})
-            known, new_bytes, stored = set(sound), 0, 0
             for _ in range(TRIES):
-                missing = {}
-                for e in entries.values():
-                    for i, piece in enumerate(_pieces(e)):
-                        if piece not in known:
-                            missing.setdefault(piece, (e["path"], i * BLOCK, min(BLOCK, e["size"] - i * BLOCK)))
-                changed = set()
-                for pack, index in self._pack(tree, missing, changed):
-                    known |= set(index)
-                    new_bytes += sum(index.values())
-                    stored += pack.stat().st_size
-                if not changed:
+                if not (changed := _pack_files(tree, entries.values(), sizes, packer)):
                     break
-                entries = _scan_again(tree, changed, entries, exclude)  # they changed before their new pieces were stored
+                entries = _scan_again(tree, changed, entries, exclude, sizes)  # they changed before their new pieces were stored
             else:
                 raise SourceChanged(f"{len(changed)} files kept changing, such as {tree / min(changed)}")
-            return self._publish(tree, sorted(entries.values(), key=lambda e: _tree_order(e["path"])), label, created,
-                                 exclude, new_bytes, stored, tuple(damaged))
+            return _finish(packer, sorted(entries.values(), key=lambda e: _tree_order(e["path"])), label, tree, exclude, created)
+
+    def create_from(self, command, name, *, label="", created=None, wait=60):
+        """Take a snapshot of what a command prints, as one file with this name. A command that fails leaves no snapshot.
+
+        The output is read once and is never on this machine's disk. The arguments may hold a password, so they are not recorded."""
+        if name in ("", ".", "..") or "/" in name or "\0" in name:
+            raise ValueError(f"{name!r} is not a file name")
+        command, now = _listed(command), time.time_ns()
+        file = {"path": name, "kind": "file", "mode": 0o600, "mtime_ns": now, "size": 0}
+        entries = [{"path": ".", "kind": "dir", "mode": 0o700, "mtime_ns": now}, file]
+        whole, blocks = hashlib.sha256(), []
+        with self._writer(wait) as writer, subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+            try:
+                packer = _Packer(writer, self.level)
+                for some in itertools.batched(_cut(process.stdout), 8):
+                    pieces = {_hash(data): data for data in some}
+                    for data in some:
+                        whole.update(data)
+                        file["size"] += len(data)
+                    blocks += map(_hash, some)
+                    for piece in packer.lacking(pieces):
+                        packer.add(piece, pieces[piece])
+                file["sha256"] = whole.hexdigest()
+                if len(blocks) > 1:
+                    file["blocks"] = blocks
+                packer.flush()
+                if code := process.wait():
+                    raise VarviteError(f"{command[0]} failed (exit code {code}), so there is no snapshot")
+            except BaseException:
+                process.kill()
+                raise
+            return _finish(packer, entries, label, command[0], (), created)
+
+    def snapshots(self):
+        """All snapshots that can be read, oldest first. verify() also reports those that cannot."""
+        return self._survey()[0]
+
+
+def _pack_files(tree, entries, sizes, packer):
+    """Give the packer what the store lacks of these files. Returns the files that no longer have the pieces they had."""
+    places, changed = {}, set()
+    for e in entries:
+        for piece, offset, size in _placed(e, sizes):
+            places.setdefault(piece, (e["path"].rpartition("/")[2], e["size"], e["path"], offset, size))
+    # In that order: files of one name are often versions of one another, and next to each other only their differences take space.
+    for piece in sorted(packer.lacking(places), key=places.get):
+        *_, rel, offset, size = places[piece]
+        data = b""
+        if f := _open_regular(tree / rel):
+            with f:
+                f.seek(offset)
+                data = f.read(size)
+        if _hash(data) == piece:
+            packer.add(piece, data)
+        else:
+            changed.add(rel)
+    packer.flush()
+    return changed
+
+
+def _finish(packer, entries, label, source, exclude, created):
+    snap = packer.writer.publish(entries, {"label": label, "source": str(source), "exclude": list(exclude),
+                                           "created": created and created.astimezone().isoformat()})
+    return replace(snap, new_bytes=packer.new_bytes, stored_bytes=snap.stored_bytes + packer.stored_bytes, _entries={e["path"]: e for e in entries})
+
+
+class _Writer:
+    """Writes to a store on this machine. It holds the store's lock only while it writes a file, never while it waits for anything."""
+
+    def __init__(self, store, wait):
+        self.store, self.wait = store, wait
+        with store._writing(wait):
+            pass  # a store that cannot be written to is better found out now than after an hour of reading
+        self.packs, self.sizes = _Packs(store.packs, _unchanged), {}
+
+    def held(self, pieces):
+        for piece in pieces:
+            if piece not in self.sizes and (found := self.packs.find(piece)):
+                self.sizes[piece] = found[1]
+        return {piece for piece in pieces if piece in self.sizes}
+
+    def put(self, pack):
+        index = {}
+
+        def check(path):
+            pieces = _members(path)
+            index.update(next(pieces))
+            for _ in pieces:
+                pass
+
+        with self.store._writing(self.wait):
+            self.store._write("pack", pack, self.store.packs / f"{_hash(pack)}.tar.zst", check)
+        self.sizes |= index
+
+    def publish(self, entries, about):
+        try:
+            _checked_paths(entries)
+            files = [e for e in entries if e["kind"] == "file"]
+            if wrong := [e["path"] for e in files if sum(self.sizes[piece] for piece in _pieces(e)) != e["size"]]:
+                raise ValueError(f"{wrong[0]} does not have the length of its pieces")
+            created = (datetime.datetime.fromisoformat(about["created"]) if about["created"] else datetime.datetime.now()).astimezone()
+            header = {"format": 2 if any("blocks" in e for e in files) else 1, "created": created.isoformat(), "label": "" + about["label"],
+                      "source": "" + about["source"], "exclude": ["" + pattern for pattern in about["exclude"]],
+                      "files": len(files), "bytes": sum(e["size"] for e in files)}
+        except BROKEN as problem:
+            raise Damaged(f"the list of paths is not one a snapshot can have: {problem!r}") from problem
+        packed = io.BytesIO()
+        with _compressing(packed, self.store.level) as z:
+            z.write(_lines(header, *entries))
+        data = packed.getvalue()
+
+        def check(path):
+            with _unpacked(path) as f:
+                if [json.loads(line) for line in f] != [header, *entries]:
+                    raise Damaged("the list of paths did not read back as written")
+
+        with self.store._writing(self.wait):
+            final = self.store._write("snapshot", data, self.store.manifests / f"{created:%Y-%m-%d-%H%M%S}-{_hash(data)}.jsonl.zst", check)
+        return self.store._snapshot(final, header, stored_bytes=len(data), damaged=tuple(sorted(self.packs.damaged)))
+
+
+class Store(_Target):
+    """A store on this machine."""
+
+    def __init__(self, root, *, level=10):
+        self.root = Path(os.path.realpath(Path(root).expanduser()))
+        self.packs, self.manifests, self._tmp = self.root / "packs", self.root / "snapshots", self.root / "tmp"
+        self.level = level
+
+    def _refuse(self, tree):
+        if self.root == tree or tree in self.root.parents or self.root in tree.parents:
+            raise ValueError("The store and the folder it backs up must not contain each other")
+
+    @contextlib.contextmanager
+    def _writer(self, wait):
+        yield _Writer(self, wait)
 
     @contextlib.contextmanager
     def _writing(self, wait):
@@ -430,142 +735,46 @@ class Store:
                 for leftover in self._tmp.glob(kind):
                     leftover.unlink()
             if not (self.root / "README.txt").exists():
-                self._write("README.txt", lambda f: f.write(README.encode()), lambda path, digest: self.root / "README.txt")
+                self._write("README.txt", README.encode(), self.root / "README.txt")
             yield
 
-    def _write(self, kind, fill, target):
-        """Write a file under a temporary name, force it to disk, and give it its final name. target(path, digest) checks it first."""
+    def _write(self, kind, data, final, check=lambda path: None):
+        """Write a file under a temporary name, force it to disk, read it back and check it, and only then give it its final name."""
         fd, name = tempfile.mkstemp(prefix=kind + "-", dir=self._tmp)
         path = Path(name)
         try:
             with open(fd, "wb") as f:
-                fill(f)
+                f.write(data)
                 f.flush()
                 _settle(f.fileno())
-            final = target(path, _file_hash(path))
+            if _file_hash(path) != _hash(data):
+                raise Damaged(f"the disk did not return the {kind} as it was written")
+            check(path)
             os.replace(path, final)  # the name is the contents, so replacing can only repair
             _settle_folder(final.parent)
             return final
         finally:
             path.unlink(missing_ok=True)
 
-    def _zstd(self, f):
-        p = zstd.CompressionParameter
-        return zstd.ZstdFile(f, "wb", options={p.compression_level: self.level, p.window_log: WINDOW,
-                                               p.enable_long_distance_matching: 1, p.checksum_flag: 1})
-
-    def _pack(self, tree, missing, changed):
-        """Store the missing pieces, yielding (pack, its index). A file that no longer has the piece goes into `changed`."""
-        batch, held = {}, 0
-        # Files of one name are often versions of one another; next to each other in a pack, only their differences take space.
-        order = sorted(missing.items(), key=lambda m: (m[1][0].rpartition("/")[2], m[1][2], m[1][0], m[1][1]))
-        for piece, (rel, offset, size) in order:
-            data = b""
-            if f := _open_regular(tree / rel):
-                with f:
-                    f.seek(offset)
-                    data = f.read(size)
-            if _hash(data) != piece:
-                changed.add(rel)
-                continue
-            if held + size + EXTRA > PACK and batch:
-                yield self._store_pack(batch)
-                batch, held = {}, 0
-            batch[piece], held = data, held + size + EXTRA
-        if batch:
-            yield self._store_pack(batch)
-
-    def _store_pack(self, batch):
-        index = {piece: len(data) for piece, data in batch.items()}
-
-        def fill(f):
-            with self._zstd(f) as z, tarfile.open(fileobj=z, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
-                for name, data in [("index.json", json.dumps({"format": FORMAT, "blocks": index}).encode()),
-                                   *(("data/" + piece, data) for piece, data in batch.items())]:
-                    info = tarfile.TarInfo(name)
-                    info.size, info.mode = len(data), 0o600
-                    tar.addfile(info, io.BytesIO(data))
-
-        def checked(path, digest):
-            pieces = _members(path)  # read it back and check every piece before it may count as stored
-            if next(pieces) != index:
-                raise Damaged("the disk returned another pack than the one just written")
-            for _ in pieces:
-                pass
-            return self.packs / f"{digest}.tar.zst"
-
-        return self._write("pack", fill, checked), index
-
-    def _publish(self, tree, entries, label, created, exclude, new_bytes, stored, damaged):
-        _checked_paths(entries)
-        created = (created or datetime.datetime.now()).astimezone()  # a time without a zone is local
-        files = [e for e in entries if e["kind"] == "file"]
-        header = {"format": FORMAT, "created": created.isoformat(), "label": label, "source": str(tree), "exclude": list(exclude),
-                  "files": len(files), "bytes": sum(e["size"] for e in files)}
-
-        def fill(f):
-            with self._zstd(f) as z:
-                for line in (header, *entries):
-                    z.write(json.dumps(line, separators=(",", ":")).encode() + b"\n")
-
-        def checked(path, digest):
-            final = self.manifests / f"{created:%Y-%m-%d-%H%M%S}-{digest}.jsonl.zst"
-            with _unpacked(path) as f:
-                if [json.loads(line) for line in f] != [header, *entries]:
-                    raise Damaged("the list of paths did not read back as written")
-            return final
-
-        final = self._write("snapshot", fill, checked)
-        return self._snapshot(final, header, new_bytes=new_bytes, stored_bytes=stored + final.stat().st_size, damaged=damaged)
-
-    # reading
-
-    # Names that start with a dot are not ours: on some disks macOS puts a ._ file beside every file.
-
-    def _index(self):
-        """(piece -> packs that list it, packs whose index cannot be read)."""
-        where, unreadable = defaultdict(list), []
-        for path in sorted(self.packs.glob("[!.]*.tar.zst")):
-            pieces = _members(path)
-            try:
-                for piece in next(pieces):
-                    where[piece].append(path)
-            except Damaged:
-                unreadable.append(path)
-            finally:
-                pieces.close()
-        return where, unreadable
-
-    def _sound_packs(self, needed):
-        """(needed piece -> a pack that has it and still has the bytes it was checked with, names of packs that do not).
-
-        The name of a pack is the hash of its bytes, and those bytes were unpacked and checked before the pack got its name.
-        The same bytes unpack to the same pieces, so hashing the pack again proves them, without unpacking."""
-        where, unreadable = self._index()
-        sound = {path: _named_by_contents(path) for path in {p for piece in needed for p in where.get(piece, ())}}
-        found = {piece: pack for piece in needed if (pack := next((p for p in where.get(piece, ()) if sound[p]), None))}
-        return found, [p.name for p in unreadable] + sorted(p.name for p, good in sound.items() if not good)
-
     def _snapshot(self, path, header, **more):
         stamp, _, digest = path.name.partition(".")[0].rpartition("-")
-        return Snapshot(f"{stamp}-{digest[:8]}", datetime.datetime.fromisoformat(header["created"]), header["label"], Path(header["source"]),
-                        header["files"], header["bytes"], path, **more)
+        try:
+            return Snapshot(f"{stamp}-{digest[:8]}", datetime.datetime.fromisoformat(header["created"]).astimezone(), "" + header["label"],
+                            Path(header["source"]), 0 + header["files"], 0 + header["bytes"], path, **more)
+        except BROKEN as problem:
+            raise Damaged(f"snapshot {path.name[:26]}: {problem!r}") from problem
 
     def _survey(self):
         """(readable snapshots, oldest first; path of each unreadable one -> what is wrong with it)."""
         if not self.manifests.is_dir():
             raise NotFound(f"there is no store at {self.root}")
         found, unreadable = [], {}
-        for path in sorted(self.manifests.glob("[!.]*.jsonl.zst")):
+        for path in sorted(self.manifests.glob(OURS + ".jsonl.zst")):
             try:
                 found.append(self._snapshot(path, _read_manifest(path, header_only=True)[0]))
             except Damaged as problem:
                 unreadable[path] = str(problem)
         return sorted(found, key=lambda s: (s.created, s.id)), unreadable
-
-    def snapshots(self):
-        """All snapshots that can be read, oldest first. verify() also reports those that cannot."""
-        return self._survey()[0]
 
     def get(self, id):
         """The snapshot with this id, or the only one whose id starts with it. 'latest' is the newest."""
@@ -575,7 +784,7 @@ class Store:
                 raise Damaged([*newer, f"the newest one that can be read is {found[-1].id}; ask for it by that id" if found else "no other is left"])
             if found:
                 return found[-1]
-        paths = [p for p in self.manifests.glob("[!.]*.jsonl.zst") if p.name.startswith(id)]
+        paths = [p for p in self.manifests.glob(OURS + ".jsonl.zst") if p.name.startswith(id)]
         if len(paths) == 1:
             return self._snapshot(paths[0], _read_manifest(paths[0], header_only=True)[0])
         raise NotFound(f"{len(paths)} snapshots in {self.root} start with {id!r}" if paths else f"no snapshot {id!r} in {self.root}")
@@ -585,36 +794,25 @@ class Store:
 
         One snapshot's list of paths is in memory at a time, and each pack is unpacked once however many snapshots need it."""
         chosen, lost_lists = ([self.get(id)], {}) if id else self._survey()
-        where, unreadable = self._index()
-        problems, broken, sound = list(lost_lists.values()), {path.name: f"pack {path.name[:12]} cannot be read" for path in unreadable}, {}
+        packs, problems = _Packs(self.packs, _unpacks), list(lost_lists.values())
 
-        def whole(pack):
-            if pack not in sound:
-                try:
-                    if not _named_by_contents(pack):
-                        raise Damaged(f"pack {pack.name[:12]} has changed since it was written")
-                    for _ in _members(pack):
-                        pass
-                    sound[pack] = True
-                except Damaged as problem:
-                    broken[pack.name] = str(problem)
-                    sound[pack] = False
-            return sound[pack]
+        def whole(e):
+            found = [packs.find(piece) for piece in _pieces(e)]
+            return all(found) and sum(size for _, size in found) == e.get("size", 0)
 
-        for pack in () if id else sorted({p for packs in where.values() for p in packs}):
-            whole(pack)
+        for path in () if id else sorted({path for found in packs.where.values() for path, _ in found}):
+            packs.sound(path)
         for snap in chosen:
             try:
                 entries = _checked_paths(_read_manifest(snap.manifest)[1])
             except Damaged as problem:
                 problems += problem.problems
                 continue
-            lost = [e["path"] for e in entries if not all(any(whole(pack) for pack in where.get(p, ())) for p in _pieces(e))]
-            if lost:
+            if lost := [e["path"] for e in entries if not whole(e)]:
                 problems.append(f"snapshot {snap.id}: {len(lost)} files cannot be restored, such as {lost[0]}")
-        if problems or broken and not chosen:  # without a snapshot, nothing shows that a damaged pack is not needed
-            raise Damaged([*problems, *broken.values()])
-        return [replace(snap, damaged=tuple(sorted(broken))) for snap in chosen]
+        if problems or packs.damaged and not chosen:  # without a snapshot, nothing shows that a damaged pack is not needed
+            raise Damaged([*problems, *packs.damaged.values()])
+        return [replace(snap, damaged=tuple(sorted(packs.damaged))) for snap in chosen]
 
     def restore(self, id, destination, *, only=()):
         """Write a snapshot out as a new folder. `only` limits it to some of its paths. Never overwrites.
@@ -624,9 +822,8 @@ class Store:
         that the destination cannot hold, such as on a USB stick, are named in `inexact` of the snapshot returned."""
         snap = self.get(id)
         final = Path(os.path.abspath(Path(destination).expanduser()))
-        if os.path.lexists(final):
-            raise FileExistsError(errno.EEXIST, "Varvite never overwrites; choose a new folder", str(final))
-        entries = _choose(_checked_paths(_read_manifest(snap.manifest)[1]), [o.strip("/") for o in _listed(only)], snap.id)
+        _must_be_new(final)
+        entries = _choose(snap.manifest, only)
         size = sum(e.get("size", 0) for e in entries)
         if shutil.disk_usage(final.parent).free < size + 4096 * len(entries):
             raise OSError(errno.ENOSPC, f"the snapshot needs {size} bytes", str(final.parent))
@@ -634,23 +831,33 @@ class Store:
         try:
             self._fill(stage / "tree", entries)
             restored = _by_our_names(_scan(stage / "tree"), {e["path"] for e in entries})
-            facts = lambda e: e and {k: v for k, v in e.items() if k not in ("path", "mode", "mtime_ns")}
+            facts = lambda e: e and [e.get(k) for k in ("kind", "size", "sha256", "target")]
             wanted = {e["path"]: e for e in entries}
             if differ := sorted(p for p in wanted.keys() | restored.keys() if facts(wanted.get(p)) != facts(restored.get(p))):
                 raise VarviteError(f"the restored folder differs from the snapshot in {len(differ)} paths, such as {differ[0]}")
-            inexact = tuple(e["path"] for e in entries if e != restored[e["path"]])
+            dress = lambda e: (e["path"], e["mtime_ns"], e.get("mode", 0) | READING[e["kind"]])
+            inexact = {e["path"] for e in entries if dress(e) != dress(restored[e["path"]])}
             if os.path.lexists(final):
                 raise FileExistsError(errno.EEXIST, "appeared while restoring", str(final))
-            os.chmod(stage / "tree", entries[0]["mode"] | 0o700)  # moving a folder needs leave to write in it
+            for e in reversed(entries[1:]):  # what not even its owner may read had to stay readable until it was compared
+                if e.get("mode", 0) & READING[e["kind"]] != READING[e["kind"]] and not _dress(stage / "tree" / e["path"], e):
+                    inexact.add(e["path"])
+            with contextlib.suppress(OSError):
+                os.chmod(stage / "tree", entries[0]["mode"] | 0o700)  # moving a folder needs leave to write in it
             os.rename(stage / "tree", final)  # a rename of a folder can replace nothing but an empty folder
-            _dress(final, entries[0])
+            if not _dress(final, entries[0]):
+                inexact.add(".")
             _settle_folder(final.parent)
         finally:
             _discard(stage)
-        return replace(snap, inexact=inexact)
+        return replace(snap, inexact=tuple(e["path"] for e in entries if e["path"] in inexact))
 
     def _fill(self, top, entries):
-        wanted = defaultdict(list)  # piece -> every place it belongs
+        packs = _Packs(self.packs, _unchanged)
+        found = {piece: packs.find(piece) for e in entries for piece in _pieces(e)}
+        if lost := [e["path"] for e in entries if not all(found[piece] for piece in _pieces(e))]:
+            raise Damaged([f"cannot restore {path}" for path in lost] + list(packs.damaged.values()))
+        sizes, wanted = {piece: size for piece, (_, size) in found.items()}, defaultdict(list)  # wanted: piece -> every place it belongs
         for e in entries:
             path = top / e["path"]
             try:
@@ -661,13 +868,9 @@ class Store:
                         f.truncate(e["size"])
             except FileExistsError:
                 raise VarviteError(f"this disk cannot hold {e['path']} beside another name that differs only in case or spelling") from None
-            if e["kind"] == "file":
-                for i, piece in enumerate(_pieces(e)):
-                    wanted[piece].append((path, i * BLOCK))
-        where, damaged = self._sound_packs(set(wanted))
-        if lost := {str(places[0][0].relative_to(top)) for piece, places in wanted.items() if piece not in where}:
-            raise Damaged([f"cannot restore {path}" for path in sorted(lost)] + [f"pack {name[:12]} is damaged" for name in damaged])
-        for pack in dict.fromkeys(where.values()):
+            for piece, offset, _ in _placed(e, sizes):
+                wanted[piece].append((path, offset))
+        for pack in dict.fromkeys(path for path, _ in found.values()):
             pieces = _members(pack)
             next(pieces)
             for piece, data in pieces:
@@ -679,20 +882,26 @@ class Store:
             if e["kind"] == "link":
                 os.symlink(e["target"], top / e["path"])
         for e in reversed(entries):  # contents before their folder, whose time they would change
-            _dress(top / e["path"], e)
+            _dress(top / e["path"], e, READING[e["kind"]])
         for e in entries:
             if e["kind"] == "file":
                 with open(top / e["path"], "rb") as f:
                     os.fsync(f.fileno())
 
 
-def _dress(path, entry):
-    """Set permissions and time as recorded. Where the destination refuses, the comparison that follows sees it."""
-    if entry["kind"] != "link":
-        with contextlib.suppress(OSError):
-            os.chmod(path, entry["mode"])
-    with contextlib.suppress(OSError):
-        os.utime(path, ns=(entry["mtime_ns"],) * 2, follow_symlinks=False)
+READING = {"dir": 0o500, "file": 0o400, "link": 0}    # the permissions it takes to read one
+
+
+def _dress(path, entry, besides=0):
+    """Set permissions and time as recorded. Returns whether the disk took them exactly."""
+    mode, times = entry.get("mode", 0) | besides, (entry["mtime_ns"],) * 2
+    with contextlib.suppress(OSError, OverflowError):
+        if entry["kind"] != "link":
+            os.chmod(path, mode)
+    with contextlib.suppress(OSError, OverflowError):
+        os.utime(path, ns=times, follow_symlinks=False)
+    s = os.lstat(path)
+    return s.st_mtime_ns == times[0] and (entry["kind"] == "link" or stat.S_IMODE(s.st_mode) == mode)
 
 
 def _by_our_names(found, names):
@@ -737,15 +946,268 @@ def _tree_order(path):
     return [] if path == "." else path.split("/")
 
 
-def _choose(entries, only, id):
-    """The entries at or below the chosen paths, with the folders that lead to them."""
+def _must_be_new(path):
+    if os.path.lexists(path):
+        raise FileExistsError(errno.EEXIST, "Varvite never overwrites; choose a new folder", str(path))
+
+
+def _choose(manifest, only):
+    """The entries of a snapshot at or below the chosen paths, with the folders that lead to them."""
+    entries, only = _checked_paths(_read_manifest(manifest)[1]), [path.strip("/") for path in _listed(only)]
     if not only or "." in only:
         return entries
     paths = {e["path"] for e in entries}
     if unknown := [o for o in only if o not in paths]:
-        raise NotFound(f"{unknown[0]!r} is not in snapshot {id}")
+        raise NotFound(f"{unknown[0]!r} is not in snapshot {manifest.name[:26]}")
     leading = {"."} | {"/".join(o.split("/")[:n]) for o in only for n in range(1, o.count("/") + 1)}
     return [e for e in entries if e["path"] in leading or _covered(e["path"], only)]
+
+
+# --- stores on other machines --------------------------------------------------------------------------------------
+#
+# Varvite here talks with Varvite there over ssh: one call, one answer, in turn. Each is a line of JSON and the bytes it announces.
+# The calls that write are those of a writer. The machine with the store checks what arrives with the code it would use by itself.
+
+PLACE = re.compile(r"((?:[^@:/]+@)?\[[^\]]+\]|[^:/\[]+):(.+)")     # HOST:STORE. As with rsync, a colon after a slash is part of a local path
+# Gives up after a dead minute. ssh cannot notice that on a connection it shares with other sessions, so this one is not shared.
+SSH = ("ssh", "-T", "-oConnectTimeout=30", "-oServerAliveInterval=15", "-oServerAliveCountMax=4", "-oControlMaster=no", "-oControlPath=none")
+PROTOCOL = 1
+NAME = re.compile(r"[0-9a-f]{64}\.tar\.zst|\d{4}-\d\d-\d\d-\d{6}-[0-9a-f]{64}\.jsonl\.zst")    # of a pack, or of a snapshot
+LARGEST = 1 << 30     # the most bytes one call may announce
+# What ssh starts there: a line that asks for the code of Varvite and runs it. The quotes and characters in it suit every shell.
+# With -I, a stray Python file in the home folder there cannot take the place of a module.
+BOOT = ('import sys,json;print("\\nvarvite wants its code",*sys.version_info[:2],flush=True);f=sys.stdin.buffer;'
+        'm=json.loads(f.readline());sys.argv=m["argv"];exec(compile(f.read(m["size"]),"varvite.py","exec"))')
+
+
+class _Line:
+    """The conversation, seen from here."""
+
+    def __init__(self, host, root, python):
+        self.host = host
+        self.ssh = subprocess.Popen([*SSH, "--", host, f"{python} -I -c '{BOOT}'"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            greeting = self._greeting()
+            if greeting[1] == "wants":
+                if tuple(map(int, greeting[-2:])) < (3, 14):
+                    raise VarviteError(f"{host} has Python {'.'.join(greeting[-2:])}, and Varvite needs 3.14 or newer there. "
+                                       "If it has one under another name, give that name with --python")
+                code = Path(__file__).read_bytes()
+                self._say({"argv": ["varvite", "receive", "--readable", "--", root], "size": len(code)}, code)
+                greeting = self._greeting()
+            if greeting != ["varvite", "receives", str(PROTOCOL)]:
+                raise VarviteError(f"the Varvite installed on {host} is of another version")
+        except BaseException:
+            self.close(at_once=True)
+            raise
+
+    def _greeting(self):
+        """The first line that is ours. What the shell there prints before it, such as a welcome, is passed over."""
+        heard = 0
+        while heard < 1 << 16 and (line := self.ssh.stdout.readline(1 << 16)):
+            if line.startswith((b"varvite wants ", b"varvite receives ")):
+                return line.decode().split()
+            heard += len(line)
+        raise VarviteError(f"{self.host} did not answer as Varvite does")
+
+    def _say(self, about, data=b""):
+        try:
+            self.ssh.stdin.write(_lines(about))
+            self.ssh.stdin.write(data)
+            self.ssh.stdin.flush()
+        except OSError as problem:
+            raise _Broken(f"the connection to {self.host} broke") from problem
+
+    def call(self, call, data=b"", /, **more):
+        self._say({"call": call, "size": len(data), **more}, data)
+        try:
+            about = json.loads(self.ssh.stdout.readline(LARGEST))
+            answer = self.ssh.stdout.read(_size_of(about))
+        except BROKEN:  # half a line
+            answer, about = b"", {"size": -1}
+        if len(answer) != about["size"]:
+            raise _Broken(f"the connection to {self.host} broke")
+        if kind := about.get("error"):
+            known = {c.__name__: c for c in (SourceChanged, Damaged, NotFound, Busy)}
+            raise known.get(kind, VarviteError)(about.get("problems") or f"{self.host}: {about.get('text')}")
+        return answer
+
+    def close(self, at_once=False):
+        if at_once:
+            self.ssh.kill()
+        with contextlib.suppress(OSError):
+            self.ssh.stdin.close()
+        self.ssh.stdout.close()
+        self.ssh.wait()
+
+
+class _Broken(VarviteError):
+    pass
+
+
+def _size_of(about):
+    if not 0 <= about["size"] <= LARGEST:
+        raise ValueError("no such size")
+    return about["size"]
+
+
+def _receive(store, readable):
+    """The conversation, seen from the machine with the store. Unless it is readable, all the other side can do is add to it."""
+    hear, say = sys.stdin.buffer, sys.stdout.buffer
+    sys.stdout = sys.stderr  # nothing but answers may go to the other side
+    writer = packs = None
+
+    def answer(call, data, about):
+        nonlocal writer, packs
+        pieces = lambda: [data[at:at + 32].hex() for at in range(0, len(data), 32)]
+        match call:
+            case "begin":
+                writer = _Writer(store, about["wait"])
+                return b""
+            case "held" if writer:
+                asked = pieces()
+                held = writer.held(asked)
+                return bytes(piece in held for piece in asked)
+            case "put" if writer:
+                writer.put(data)
+                return b""
+            case "publish" if writer:
+                about, *entries = map(json.loads, io.BytesIO(zstd.decompress(data)))
+                if not readable:
+                    about["created"] = None  # whoever may only add does not choose which snapshot is the newest
+                return _lines(_to_send(writer.publish(entries, about)))
+            case "survey" if readable:
+                found, unreadable = store._survey()
+                return _lines([[_to_send(s) for s in found], {path.name: why for path, why in unreadable.items()}])
+            case "verify" if readable:
+                return _lines([_to_send(s) for s in store.verify(about["id"])])
+            case "get" if readable:
+                snap = store.get(about["id"])
+                return _lines([snap.manifest.name, _to_send(snap)])
+            case "packs" if readable:
+                packs = packs or _Packs(store.packs, _unchanged)
+                found = [packs.find(piece) for piece in pieces()]
+                if not all(found):
+                    raise Damaged([f"{found.count(None)} pieces of it are lost", *packs.damaged.values()])
+                return _lines(sorted({path.name for path, _ in found}))
+            case "file" if readable and about["folder"] in ("packs", "snapshots") and NAME.fullmatch(about["name"]):
+                return (store.root / about["folder"] / about["name"]).read_bytes()
+        raise VarviteError(f"this store does not answer the call {call!r}")
+
+    say.write(f"\nvarvite receives {PROTOCOL}\n".encode())
+    say.flush()
+    while line := hear.readline(1 << 16):
+        try:
+            about = json.loads(line)
+            if len(data := hear.read(_size_of(about))) != about["size"]:
+                return
+        except BROKEN:
+            return  # the line broke, and with it what was being said
+        try:
+            result, about = answer(about["call"], data, about), {}
+        except (VarviteError, OSError, *BROKEN) as problem:
+            result, about = b"", {"error": type(problem).__name__, "text": str(problem), "problems": getattr(problem, "problems", None)}
+        say.write(_lines({**about, "size": len(result)}) + result)
+        say.flush()
+
+
+def _to_send(snap):
+    return {k: getattr(snap, k) for k in ("id", "label", "files", "bytes", "stored_bytes", "damaged")} | {
+        "created": snap.created.isoformat(), "source": str(snap.source)}
+
+
+def _as_sent(facts):
+    return Snapshot(**facts | {"created": datetime.datetime.fromisoformat(facts["created"]), "source": Path(facts["source"]),
+                               "damaged": tuple(facts["damaged"])})
+
+
+class _FarWriter:
+    """The three calls of a writer, answered by one on the other machine."""
+
+    def __init__(self, line):
+        self.line = line
+
+    def held(self, pieces):
+        return set(itertools.compress(pieces, self.line.call("held", b"".join(map(bytes.fromhex, pieces)))))
+
+    def put(self, pack):
+        self.line.call("put", pack)
+
+    def publish(self, entries, about):
+        try:
+            return _as_sent(json.loads(self.line.call("publish", zstd.compress(_lines(about, *entries)))))
+        except _Broken as problem:
+            raise VarviteError(f"{problem} just when the snapshot was being made. List the snapshots there to see whether it exists") from None
+
+
+class Remote(_Target):
+    """A store on another machine, reached with ssh. Varvite sends itself along, so all it needs there is Python 3.14 or newer."""
+
+    def __init__(self, place, *, python="python3", level=10):
+        if not (parts := PLACE.fullmatch(place)):
+            raise ValueError(f"{place!r} is not of the form HOST:STORE")
+        self.host, self.root, self.python, self.level = re.sub(r"[\[\]]", "", parts[1]), parts[2], python, level
+
+    @contextlib.contextmanager
+    def _line(self):
+        line = _Line(self.host, self.root, self.python)
+        try:
+            yield line
+        except BaseException:
+            line.close(at_once=True)
+            raise
+        line.close()
+
+    @contextlib.contextmanager
+    def _writer(self, wait):
+        with self._line() as line:
+            line.call("begin", wait=wait)
+            yield _FarWriter(line)
+
+    def _refuse(self, tree):
+        pass
+
+    def _survey(self):
+        with self._line() as line:
+            found, unreadable = json.loads(line.call("survey"))
+        return list(map(_as_sent, found)), unreadable
+
+    def get(self, id):
+        """As Store.get."""
+        with self._line() as line:
+            return self._get(line, id)[1]
+
+    def _get(self, line, id):
+        name, facts = json.loads(line.call("get", id=id))
+        if not NAME.fullmatch(name) or not name.startswith(facts["id"]) or id != "latest" and not name.startswith(id):
+            raise VarviteError(f"{self.host} answered with snapshot {name[:26]} when asked for {id}")
+        return name, _as_sent(facts)
+
+    def verify(self, id=None):
+        """As Store.verify. The other machine reads and checks; nothing is copied here."""
+        with self._line() as line:
+            return list(map(_as_sent, json.loads(line.call("verify", id=id))))
+
+    def restore(self, id, destination, *, only=()):
+        """As Store.restore. The packs it needs are first copied to a store beside the destination, which checks them and is then removed."""
+        final, only = Path(os.path.abspath(Path(destination).expanduser())), _listed(only)
+        _must_be_new(final)
+        with self._line() as line:
+            near = Store(tempfile.mkdtemp(prefix=".varvite-", dir=final.parent))
+
+            def fetch(folder, name):
+                if not NAME.fullmatch(name):
+                    raise VarviteError(f"{self.host} named a file {name!r}, which no store has")
+                (near.root / folder).mkdir(exist_ok=True)
+                (near.root / folder / name).write_bytes(line.call("file", folder=folder, name=name))
+            try:
+                fetch("snapshots", name := self._get(line, id)[0])
+                needed = dict.fromkeys(piece for e in _choose(near.manifests / name, only) for piece in _pieces(e))
+                for pack in json.loads(line.call("packs", b"".join(map(bytes.fromhex, needed)))):
+                    fetch("packs", pack)
+                return replace(near.restore(name.partition(".")[0], final, only=only), manifest=None)
+            finally:
+                _discard(near.root)
 
 
 # --- command line -----------------------------------------------------------------------------------------------
@@ -766,22 +1228,32 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
 
     def command(name, help, *arguments):
-        p = commands.add_parser(name, help=help)
-        p.add_argument("store")
+        p = commands.add_parser(name, help=help, aliases=["send"] if name == "create" else [])
+        p.add_argument("store", help="a folder, or HOST:FOLDER to reach it with ssh")
+        p.add_argument("--python", default="python3", metavar="COMMAND", help="how to start Python 3.14 or newer on HOST")
         for argument, options in arguments:
             p.add_argument(argument, **options)
 
-    command("create", "take a snapshot of a folder", ("tree", {}), ("--label", {"default": ""}),
+    command("create", "take a snapshot of a folder, or of what a command prints", ("source", {"nargs": "+", "help": "the folder, or after --from-command and -- the command"}),
+            ("--from-command", {"metavar": "NAME", "help": "keep what a command prints, as a file with this name"}), ("--label", {"default": ""}),
             ("--exclude", {"action": "append", "default": [], "metavar": "PATTERN", "help": "such as cache or '**/*.tmp'; may be repeated"}))
     command("list", "list the snapshots, oldest first")
     command("verify", "check one snapshot, or all", ("id", {"nargs": "?"}))
     command("restore", "write a snapshot out as a new folder", ("id", {"help": "an id from list, its beginning, or 'latest'"}), ("destination", {}),
             ("--only", {"action": "append", "default": [], "metavar": "PATH", "help": "a file or folder in the snapshot; may be repeated"}))
+    command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}))
     args = parser.parse_args(argv)
-    store = Store(args.store)
+    if args.command in ("create", "send") and not args.from_command and len(args.source) > 1:
+        parser.error("one folder at a time")
     try:
-        if args.command == "create":
-            s = store.create(args.tree, label=args.label, exclude=args.exclude)
+        store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
+        if args.command == "receive":
+            _receive(store, args.readable)
+        elif args.command in ("create", "send"):
+            if args.from_command:
+                s = store.create_from(args.source, args.from_command, label=args.label)
+            else:
+                s = store.create(args.source[0], label=args.label, exclude=args.exclude)
             print(f"{_line(s)}\nNew contents {_size(s.new_bytes)}, stored in {_size(s.stored_bytes)}. Read back and verified.")
             for name in s.damaged:
                 print(f"Pack {name[:12]} is damaged. What this snapshot needs of it is stored again. Run verify to see what older ones lost.")
