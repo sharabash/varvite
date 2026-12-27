@@ -40,7 +40,7 @@ try:
 except ImportError:
     raise ImportError("Varvite needs Python 3.14 or newer, which has Zstandard built in.") from None
 
-__all__ = ["Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
+__all__ = ["estimate", "archive", "Estimate", "Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
 
 FORMAT = 2            # 2: a file in several pieces may be cut anywhere. 1: every 8 MB. A snapshot without such a file is still written as 1
 BLOCK = 8 << 20       # the largest piece. A file up to this size is one piece; a larger one is cut where its contents suggest it
@@ -111,6 +111,12 @@ class Snapshot:
                 raise VarviteError("the paths of a snapshot on another machine are known only to the object that create() returned")
             object.__setattr__(self, "_entries", {e["path"]: e for e in _read_manifest(self.manifest)[1]})
         return self._entries
+
+    def matches(self, tree):
+        """Compare a whole folder with the recorded paths, bytes, links, modes and modification times."""
+        actual = _scan(Path(tree).expanduser())
+        return {e["path"]: e for e in actual} == {
+            path: {k: v for k, v in e.items() if k != "blocks"} for path, e in self.entries().items()}
 
     def covers(self, path):
         """Whether replacing this path of the source now would lose nothing: its present bytes are in the snapshot, or nothing is there."""
@@ -649,6 +655,22 @@ def _finish(packer, entries, label, source, exclude, created):
     return replace(snap, new_bytes=packer.new_bytes, stored_bytes=snap.stored_bytes + packer.stored_bytes, _entries={e["path"]: e for e in entries})
 
 
+def _manifest(entries, about, level):
+    try:
+        _checked_paths(entries)
+        files = [e for e in entries if e["kind"] == "file"]
+        created = (datetime.datetime.fromisoformat(about["created"]) if about["created"] else datetime.datetime.now()).astimezone()
+        header = {"format": 2 if any("blocks" in e for e in files) else 1, "created": created.isoformat(), "label": "" + about["label"],
+                  "source": "" + about["source"], "exclude": ["" + pattern for pattern in about["exclude"]],
+                  "files": len(files), "bytes": sum(e["size"] for e in files)}
+    except BROKEN as problem:
+        raise Damaged(f"the list of paths is not one a snapshot can have: {problem!r}") from problem
+    packed = io.BytesIO()
+    with _compressing(packed, level) as z:
+        z.write(_lines(header, *entries))
+    return created, header, packed.getvalue()
+
+
 class _Writer:
     """Writes to a store on this machine. It holds the store's lock only while it writes a file, never while it waits for anything."""
 
@@ -678,21 +700,13 @@ class _Writer:
         self.sizes |= index
 
     def publish(self, entries, about):
+        created, header, data = _manifest(entries, about, self.store.level)
         try:
-            _checked_paths(entries)
-            files = [e for e in entries if e["kind"] == "file"]
+            files = (e for e in entries if e["kind"] == "file")
             if wrong := [e["path"] for e in files if sum(self.sizes[piece] for piece in _pieces(e)) != e["size"]]:
                 raise ValueError(f"{wrong[0]} does not have the length of its pieces")
-            created = (datetime.datetime.fromisoformat(about["created"]) if about["created"] else datetime.datetime.now()).astimezone()
-            header = {"format": 2 if any("blocks" in e for e in files) else 1, "created": created.isoformat(), "label": "" + about["label"],
-                      "source": "" + about["source"], "exclude": ["" + pattern for pattern in about["exclude"]],
-                      "files": len(files), "bytes": sum(e["size"] for e in files)}
         except BROKEN as problem:
-            raise Damaged(f"the list of paths is not one a snapshot can have: {problem!r}") from problem
-        packed = io.BytesIO()
-        with _compressing(packed, self.store.level) as z:
-            z.write(_lines(header, *entries))
-        data = packed.getvalue()
+            raise Damaged(f"the list of paths does not match its pieces: {problem!r}") from problem
 
         def check(path):
             with _unpacked(path) as f:
@@ -702,6 +716,128 @@ class _Writer:
         with self.store._writing(self.wait):
             final = self.store._write("snapshot", data, self.store.manifests / f"{created:%Y-%m-%d-%H%M%S}-{_hash(data)}.jsonl.zst", check)
         return self.store._snapshot(final, header, stored_bytes=len(data), damaged=tuple(sorted(self.packs.damaged)))
+
+
+@dataclass(frozen=True)
+class Estimate:
+    """Bytes in the source, repeated files, distinct new pieces and what a local snapshot would add."""
+    files: int
+    bytes: int
+    duplicate_bytes: int
+    new_bytes: int
+    stored_bytes: int
+    allocated_bytes: int
+    source_allocated_bytes: int
+    private_bytes: int | None
+    damaged: tuple
+    same_volume: bool
+
+
+class _Meter:
+    """The same packer as a write, but keep only the lengths. Never open the store for writing."""
+
+    def __init__(self, store):
+        self.packs = _Packs(store.packs, _unchanged)
+        self.lengths = []
+
+    def held(self, pieces):
+        return {piece for piece in pieces if self.packs.find(piece)}
+
+    def put(self, pack):
+        self.lengths.append(len(pack))
+
+
+def _private_size():
+    """macOS reports the storage a file owns apart from clones and snapshots. Other systems get no claim."""
+    if sys.platform != "darwin":
+        return lambda path: None
+    import ctypes
+    import struct
+
+    # getattrlist with ATTR_CMN_RETURNED_ATTRS and ATTR_CMNEXT_PRIVATESIZE in the extended bitmap.
+    query = struct.pack("=HHIIIII", 5, 0, 0x80000000, 0, 0, 0, 8)
+    result = ctypes.create_string_buffer(64)
+    get = ctypes.CDLL(None).getattrlist
+    get.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+
+    def private(path):
+        if get(os.fsencode(path), query, result, len(result), 0x21) == 0:  # NOFOLLOW | ATTR_CMN_EXTENDED
+            if struct.unpack_from("=I", result, 20)[0] & 8:
+                return struct.unpack_from("=Q", result, 24)[0]
+        return None
+
+    return private
+
+
+def _footprint(tree, files):
+    """Count a hard-linked file once. Credit no space to removing a name that may have other links."""
+    private, seen, allocated, owned = _private_size(), set(), 0, 0
+    for e in files:
+        path = tree / e["path"]
+        s = path.lstat()
+        key = s.st_dev, s.st_ino
+        if key in seen:
+            continue
+        seen.add(key)
+        allocated += s.st_blocks * 512
+        if s.st_nlink == 1 and owned is not None:
+            size = private(path)
+            owned = None if size is None else owned + size
+    return allocated, owned
+
+
+def _local_source(store, tree):
+    if not isinstance(store, Store):
+        raise ValueError("Use a local Store")
+    tree = Path(tree).expanduser()
+    if tree.is_symlink():
+        raise ValueError("Use the directory itself, not a symbolic link")
+    tree = tree.resolve(strict=True)
+    store._refuse(tree)
+    if not tree.is_dir():
+        raise NotADirectoryError(tree)
+    return tree
+
+
+def estimate(store, tree, *, label=""):
+    """Simulate a full snapshot against the current local store. No lock, temporary files or writes."""
+    tree = _local_source(store, tree)
+    sizes, meter = {}, _Meter(store)
+    packer = _Packer(meter, store.level)
+    entries = _scan(tree, sizes=sizes)
+    if not entries or _pack_files(tree, entries, sizes, packer):
+        raise SourceChanged(f"{tree} changed during the estimate")
+    _, head, manifest = _manifest(entries, dict(label=label, source=str(tree), created=None, exclude=[]), store.level)
+    files = [e for e in entries if e["kind"] == "file"]
+    unique = sum({e["sha256"]: e["size"] for e in files}.values())
+    parent = next(path for path in (store.root, *store.root.parents) if path.is_dir())
+    block = os.statvfs(parent).f_frsize or 4096
+    lengths = [*meter.lengths, len(manifest)]
+    if not (store.root / "README.txt").exists():
+        lengths.append(len(README.encode()))
+    cost = sum((size + block - 1) // block * block for size in lengths)
+    return Estimate(len(files), head["bytes"], head["bytes"] - unique, packer.new_bytes,
+                    packer.stored_bytes + len(manifest), cost, *_footprint(tree, files), tuple(sorted(meter.packs.damaged)),
+                    parent.stat().st_dev == tree.stat().st_dev)
+
+
+def archive(store, tree, *, label=""):
+    """Make a full local snapshot, prove a complete restore and compare the source again. Leave the source in place."""
+    tree = _local_source(store, tree)
+    snap = store.create(tree, label=label)
+    # Use the full manifest name. A concurrent writer can change the meaning of 'latest'.
+    key = snap.manifest.name.removesuffix(".jsonl.zst")
+    store.verify(key)
+    scratch = Path(tempfile.mkdtemp(prefix="trial-", dir=store._tmp))
+    try:
+        proof = store.restore(key, scratch / "tree")
+        if proof.inexact or not proof.matches(scratch / "tree"):
+            raise VarviteError(f"{key} did not restore exactly")
+        if not proof.matches(tree):
+            raise SourceChanged(f"{tree} differs from the archive {key}")
+    finally:
+        _discard(scratch)
+    return snap
 
 
 class Store(_Target):
@@ -1242,6 +1378,8 @@ def main(argv=None):
     command("create", "take a snapshot of a folder, or of what a command prints", ("source", {"nargs": "+", "help": "the folder, or after --from-command and -- the command"}),
             ("--from-command", {"metavar": "NAME", "help": "keep what a command prints, as a file with this name"}), ("--label", {"default": ""}),
             ("--exclude", {"action": "append", "default": [], "metavar": "PATTERN", "help": "such as cache or '**/*.tmp'; may be repeated"}))
+    for action, help in [("estimate", "measure a snapshot without writing"), ("archive", "prove a full restore and keep the source")]:
+        command(action, help + " (local only)", ("source", {}), ("--label", {"default": ""}))
     command("list", "list the snapshots, oldest first")
     command("verify", "check one snapshot, or all", ("id", {"nargs": "?"}))
     command("restore", "write a snapshot out as a new folder", ("id", {"help": "an id from list, its beginning, or 'latest'"}), ("destination", {}),
@@ -1255,7 +1393,25 @@ def main(argv=None):
         parser.error("one folder at a time")
     try:
         store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
-        if args.command == "receive":
+        if args.command in ("archive", "estimate") and isinstance(store, Remote):
+            parser.error(f"{args.command} needs a local store")
+        if args.command == "estimate":
+            e = estimate(store, args.source, label=args.label)
+            print(f"{e.files} files, {e.bytes} logical bytes, {e.source_allocated_bytes} allocated, {e.duplicate_bytes} repeated.")
+            print(f"{e.new_bytes} new bytes before compression, {e.stored_bytes} compressed including the manifest.")
+            print(f"Estimated additional allocation: {e.allocated_bytes} bytes.")
+            if not e.same_volume:
+                print(f"Separate volumes. Source private bytes: {e.private_bytes}.")
+            elif e.private_bytes is not None:
+                print(f"Source private bytes: {e.private_bytes}. Estimated net saving if retired: {e.private_bytes - e.allocated_bytes} bytes.")
+            else:
+                print("Private allocation unknown. Net saving unknown.")
+            if e.damaged:
+                print(f"Warning: {len(e.damaged)} damaged pack(s).", file=sys.stderr)
+        elif args.command == "archive":
+            snap = archive(store, args.source, label=args.label)
+            print(f"{_line(snap)}\nVerified a full restore. Source kept. Manifest: {snap.manifest}")
+        elif args.command == "receive":
             _receive(store, args.readable)
         elif args.command in ("create", "send"):
             if args.from_command:

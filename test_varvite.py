@@ -256,6 +256,71 @@ class OnlyWhatIsNew(Case):
         self.assertEqual(len(self.store.verify()), 1)
 
 
+class ColdStorage(Case):
+    def test_an_estimate_uses_the_real_packer_without_writing(self):
+        data = b"hello" * 20000
+        self.write("one", data)
+        self.write("two", data)
+        self.write("three", data + b".")
+        first = V.estimate(self.store, self.tree)
+        self.assertFalse(self.store.root.exists())
+        self.assertEqual(first.duplicate_bytes, len(data))
+        self.assertEqual(first.new_bytes, len(data) * 2 + 1)
+        self.assertLess(first.stored_bytes, 5000)
+        snap = self.store.create(self.tree)
+        self.assertLess(abs(first.stored_bytes - snap.stored_bytes), 100)
+        before = picture(self.store.root)
+        again = V.estimate(self.store, self.tree)
+        self.assertEqual(again.new_bytes, 0)
+        self.assertEqual(picture(self.store.root), before)
+        self.spoil(self.packs()[0])
+        damaged = V.estimate(self.store, self.tree)
+        self.assertTrue(damaged.damaged)
+        self.assertEqual(damaged.new_bytes, first.new_bytes)
+
+    def test_conflicting_locations_and_nonfolders(self):
+        for location in [self.tree, self.tree / "store", self.top]:
+            with self.assertRaises(ValueError):
+                V.estimate(V.Store(location), self.tree)
+        with self.assertRaises(NotADirectoryError):
+            V.estimate(self.store, self.write("file", b"data"))
+
+    def test_prove_the_full_tree_including_links_and_large_files(self):
+        self.write("one", b"data" * (V.BLOCK // 4 + 1))
+        (self.tree / "link").symlink_to("one")
+        before = picture(self.tree)
+        snap = V.archive(self.store, self.tree, label="finished")
+        self.assertTrue(snap.matches(self.tree))
+        self.assertEqual(picture(self.tree), before)
+        self.assertFalse(list(self.store._tmp.iterdir()))
+        self.write("extra", b"")
+        self.assertFalse(snap.matches(self.tree))
+        (self.tree / "extra").unlink()
+        (self.tree / "one").chmod(0o500)
+        self.assertFalse(snap.matches(self.tree))
+
+    def test_archive_never_certifies_a_changed_source(self):
+        self.write("one", b"before")
+        restore = self.store.restore
+
+        def changed(*a, **k):
+            proof = restore(*a, **k)
+            self.write("one", b"after!")
+            return proof
+
+        with mock.patch.object(self.store, "restore", changed), self.assertRaises(V.SourceChanged):
+            V.archive(self.store, self.tree)
+        self.assertEqual((self.tree / "one").read_bytes(), b"after!")
+        self.assertFalse(list(self.store._tmp.iterdir()))
+
+    def test_no_archive_success_without_a_real_restore(self):
+        self.write("one", b"before")
+        with mock.patch.object(self.store, "_fill", side_effect=OSError("full")), self.assertRaises(OSError):
+            V.archive(self.store, self.tree)
+        self.assertTrue((self.tree / "one").exists())
+        self.assertFalse(list(self.store._tmp.iterdir()))
+
+
 class NeverOverwrites(Case):
     def test_restore_refuses_whatever_is_there(self):
         self.write("a", b"1")

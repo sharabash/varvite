@@ -36,6 +36,28 @@ there.create_from(["pg_dump", "mydb"], "mydb.sql")
 
 It needs Python 3.14 or newer, on macOS or Linux.
 
+## Estimate and test a local archive
+
+```sh
+python3 varvite.py estimate ~/backups/runs ~/experiments/run-42
+python3 varvite.py archive ~/backups/runs ~/experiments/run-42 --label "completed run"
+```
+
+The local commands also work as Python functions, `varvite.estimate(store, tree)` and `varvite.archive(store, tree)`.
+
+- `estimate` uses the real compression and deduplication code without creating a store or writing files. Repeated bytes
+  count extra whole-file copies within the source. New bytes count distinct pieces absent from the store. The allocation
+  estimate rounds packs and the manifest to filesystem blocks. Compression of the timestamp can change the last few bytes.
+  On macOS, Varvite asks the filesystem for private bytes, excludes hard-linked files from that figure and estimates the
+  difference for a store on the same volume. Clones, local snapshots and filesystem overhead can change actual savings.
+- `archive` takes a complete snapshot and verifies the exact manifest. Varvite restores a temporary copy in the store,
+  compares paths, file bytes, link targets, file and directory modes, and modification times. Varvite checks the source
+  again and removes the trial copy. The destination system assigns permissions to symbolic links.
+  Allow free space for the archive plus the entire expanded tree. A failed trial can leave a snapshot. A hard kill can
+  leave a trial folder in `tmp/`. The caller must wait for success. **Varvite always keeps the source.** Any retirement
+  workflow must separately ensure exclusive ownership, confirm metadata requirements and guard against later changes.
+  The rest of the store format and the limitations under “What it promises” apply unchanged.
+
 ## Why another one
 
 Files that are nearly the same, such as many versions of one record, shrink far more together than alone. Varvite puts new files
