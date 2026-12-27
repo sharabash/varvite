@@ -40,7 +40,7 @@ try:
 except ImportError:
     raise ImportError("Varvite needs Python 3.14 or newer, which has Zstandard built in.") from None
 
-__all__ = ["estimate", "archive", "Estimate", "Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
+__all__ = ["estimate", "archive", "search", "recover", "Estimate", "Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
 
 FORMAT = 2            # 2: a file in several pieces may be cut anywhere. 1: every 8 MB. A snapshot without such a file is still written as 1
 BLOCK = 8 << 20       # the largest piece. A file up to this size is one piece; a larger one is cut where its contents suggest it
@@ -117,6 +117,35 @@ class Snapshot:
         actual = _scan(Path(tree).expanduser())
         return {e["path"]: e for e in actual} == {
             path: {k: v for k, v in e.items() if k != "blocks"} for path, e in self.entries().items()}
+
+    def matching_paths(self, terms, *, paths=False, location=""):
+        """Return relative paths, [] for a folder match alone, or None for no match."""
+        words = [os.path.expanduser(os.fspath(w)).casefold() for w in terms]
+        title = f"{location} {self.source} {self.label} {self.created.date()} {self.id}".casefold()
+        missing = [w for w in words if w not in title]
+        if not words and not paths:
+            return []
+        ranked = {}
+        for name in self.entries():
+            if name == ".":
+                continue
+            path = name.casefold()
+            if all(w in f"{self.source}/{name}".casefold() for w in missing):
+                score = sum(w in path for w in words)
+                if score or paths or missing:
+                    ranked[name] = score
+        if ranked or not missing:
+            return sorted(ranked, key=ranked.get, reverse=True)
+
+    def original(self, path):
+        """Match the historical spelling without consulting the live filesystem."""
+        path = Path(path).expanduser()
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError("use an absolute original path without '..'")
+        if path.is_relative_to(self.source):
+            rel = path.relative_to(self.source).as_posix()
+            if rel in self.entries():
+                return rel
 
     def covers(self, path):
         """Whether replacing this path of the source now would lose nothing: its present bytes are in the snapshot, or nothing is there."""
@@ -786,9 +815,7 @@ def _footprint(tree, files):
     return allocated, owned
 
 
-def _local_source(store, tree):
-    if not isinstance(store, Store):
-        raise ValueError("Use a local Store")
+def _source(store, tree):
     tree = Path(tree).expanduser()
     if tree.is_symlink():
         raise ValueError("Use the directory itself, not a symbolic link")
@@ -801,7 +828,9 @@ def _local_source(store, tree):
 
 def estimate(store, tree, *, label=""):
     """Simulate a full snapshot against the current local store. No lock, temporary files or writes."""
-    tree = _local_source(store, tree)
+    if not isinstance(store, Store):
+        raise ValueError("Use a local Store")
+    tree = _source(store, tree)
     sizes, meter = {}, _Meter(store)
     packer = _Packer(meter, store.level)
     entries = _scan(tree, sizes=sizes)
@@ -822,22 +851,50 @@ def estimate(store, tree, *, label=""):
 
 
 def archive(store, tree, *, label=""):
-    """Make a full local snapshot, prove a complete restore and compare the source again. Leave the source in place."""
-    tree = _local_source(store, tree)
+    """Take a full snapshot, prove a restore here and compare the source again. Keep the source."""
+    tree = _source(store, tree)
     snap = store.create(tree, label=label)
-    # Use the full manifest name. A concurrent writer can change the meaning of 'latest'.
-    key = snap.manifest.name.removesuffix(".jsonl.zst")
+    # A concurrent writer can change the meaning of 'latest'. Pin the complete manifest name.
+    if snap.manifest is not None:
+        key = snap.manifest.name.removesuffix(".jsonl.zst")
+        parent = store._tmp
+    else:
+        (key, recorded), = store._history(snap.id)
+        if recorded.entries() != snap.entries() or recorded.source != tree:
+            raise Damaged("the remote snapshot differs from the source inventory")
+        parent = Path(tempfile.gettempdir()).resolve()
+        if parent.is_relative_to(tree):
+            raise ValueError("the temporary restore folder would be inside the source")
     store.verify(key)
-    scratch = Path(tempfile.mkdtemp(prefix="trial-", dir=store._tmp))
+    scratch = Path(tempfile.mkdtemp(prefix="trial-", dir=parent))
     try:
         proof = store.restore(key, scratch / "tree")
-        if proof.inexact or not proof.matches(scratch / "tree"):
+        if proof.inexact or not snap.matches(scratch / "tree"):
             raise VarviteError(f"{key} did not restore exactly")
-        if not proof.matches(tree):
+        if not snap.matches(tree):
             raise SourceChanged(f"{tree} differs from the archive {key}")
     finally:
         _discard(scratch)
     return snap
+
+
+def search(store, *terms, paths=False):
+    """Yield (full ID, snapshot, relative paths), newest first. No file contents are searched."""
+    for key, snap in store._history():
+        matches = snap.matching_paths(terms, paths=paths, location=key)
+        if matches is not None:
+            yield key, snap, matches
+
+
+def recover(store, original, destination, *, id=None):
+    """Recover the unique version of an old absolute path under a new directory. Never infer 'latest'."""
+    if id is not None and not re.fullmatch(r"\d{4}-\d\d-\d\d-\d{6}-[0-9a-f]{8,64}", id):
+        raise ValueError("use a dated snapshot ID from search")
+    matches = [(key, rel) for key, snap in store._history(id) if (rel := snap.original(original)) is not None]
+    if len(matches) != 1:
+        raise NotFound(f"{len(matches)} versions of {original!r}. Search for the old path and choose a snapshot ID.")
+    key, rel = matches[0]
+    return store.restore(key, destination, only=[rel])
 
 
 class Store(_Target):
@@ -916,6 +973,13 @@ class Store(_Target):
             except Damaged as problem:
                 unreadable[path] = str(problem)
         return sorted(found, key=lambda s: (s.created, s.id)), unreadable
+
+    def _history(self, id=None):
+        chosen, lost = ([self.get(id)], {}) if id else self._survey()
+        for snap in reversed(chosen):
+            yield snap.manifest.name.removesuffix(".jsonl.zst"), snap
+        if lost:
+            raise Damaged(list(lost.values()))
 
     def get(self, id):
         """The snapshot with this id, or the only one whose id starts with it. 'latest' is the newest."""
@@ -1219,7 +1283,11 @@ def _receive(store, readable):
                 return _lines(_to_send(writer.publish(entries, about)))
             case "survey" if readable:
                 found, unreadable = store._survey()
-                return _lines([[_to_send(s) for s in found], {path.name: why for path, why in unreadable.items()}])
+                rows = [_to_send(s) for s in found]
+                if about.get("full_ids"):
+                    for row, snap in zip(rows, found):
+                        row["id"] = snap.manifest.name.removesuffix(".jsonl.zst")
+                return _lines([rows, {path.name: why for path, why in unreadable.items()}])
             case "verify" if readable:
                 return _lines([_to_send(s) for s in store.verify(about["id"])])
             case "get" if readable:
@@ -1313,6 +1381,25 @@ class Remote(_Target):
             found, unreadable = json.loads(line.call("survey"))
         return list(map(_as_sent, found)), unreadable
 
+    def _history(self, id=None):
+        """Fetch only manifests over one connection. Keep at most one temporary manifest at a time."""
+        with self._line() as line, tempfile.TemporaryDirectory() as tmp:
+            if id is None:
+                found, lost = json.loads(line.call("survey", full_ids=True))
+                ids = [s["id"] for s in reversed(found)]
+            else:
+                ids, lost = [id], {}
+            for short in ids:
+                name, _ = self._get(line, short)
+                path = Path(tmp) / name
+                path.write_bytes(line.call("file", folder="snapshots", name=name))
+                header, entries = _read_manifest(path)
+                snap = Store(tmp)._snapshot(path, header, _entries={e["path"]: e for e in _checked_paths(entries)})
+                path.unlink()
+                yield name.removesuffix(".jsonl.zst"), replace(snap, manifest=None)
+            if lost:
+                raise Damaged(list(lost.values()))
+
     def get(self, id):
         """As Store.get."""
         with self._line() as line:
@@ -1378,8 +1465,13 @@ def main(argv=None):
     command("create", "take a snapshot of a folder, or of what a command prints", ("source", {"nargs": "+", "help": "the folder, or after --from-command and -- the command"}),
             ("--from-command", {"metavar": "NAME", "help": "keep what a command prints, as a file with this name"}), ("--label", {"default": ""}),
             ("--exclude", {"action": "append", "default": [], "metavar": "PATTERN", "help": "such as cache or '**/*.tmp'; may be repeated"}))
-    for action, help in [("estimate", "measure a snapshot without writing"), ("archive", "prove a full restore and keep the source")]:
-        command(action, help + " (local only)", ("source", {}), ("--label", {"default": ""}))
+    command("estimate", "measure a snapshot without writing (local only)", ("source", {}), ("--label", {"default": ""}))
+    command("archive", "prove a full restore and keep the source", ("source", {}), ("--label", {"default": ""}))
+    command("search", "look up old paths, names, dates and labels", ("terms", {"nargs": "*"}),
+            ("--paths", {"action": "store_true", "help": "show files even when a label or folder matched"}),
+            ("--limit", {"type": int, "default": 10, "help": "maximum paths to print per snapshot"}))
+    command("recover", "retrieve an exact old path into a new folder", ("original", {}), ("destination", {}),
+            ("--id", {"help": "choose a dated snapshot when several contain the path"}))
     command("list", "list the snapshots, oldest first")
     command("verify", "check one snapshot, or all", ("id", {"nargs": "?"}))
     command("restore", "write a snapshot out as a new folder", ("id", {"help": "an id from list, its beginning, or 'latest'"}), ("destination", {}),
@@ -1393,7 +1485,7 @@ def main(argv=None):
         parser.error("one folder at a time")
     try:
         store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
-        if args.command in ("archive", "estimate") and isinstance(store, Remote):
+        if args.command == "estimate" and isinstance(store, Remote):
             parser.error(f"{args.command} needs a local store")
         if args.command == "estimate":
             e = estimate(store, args.source, label=args.label)
@@ -1410,7 +1502,22 @@ def main(argv=None):
                 print(f"Warning: {len(e.damaged)} damaged pack(s).", file=sys.stderr)
         elif args.command == "archive":
             snap = archive(store, args.source, label=args.label)
-            print(f"{_line(snap)}\nVerified a full restore. Source kept. Manifest: {snap.manifest}")
+            print(f"{_line(snap)}\nVerified a full restore. Source kept.")
+            if snap.manifest:
+                print(f"Manifest: {snap.manifest}")
+        elif args.command == "search":
+            if args.limit < 0:
+                parser.error("--limit must be nonnegative")
+            shown = False
+            for key, snap, matches in search(store, *args.terms, paths=args.paths):
+                print(key, repr(str(snap.source)), repr(snap.label))
+                for path in matches[:args.limit]:
+                    print("  ", repr(path))
+                if len(matches) > args.limit:
+                    print(f"  {len(matches) - args.limit} more paths. Increase --limit to see more.")
+                shown = True
+            if not shown:
+                print("No matching snapshots.")
         elif args.command == "receive":
             _receive(store, args.readable)
         elif args.command in ("create", "send"):
@@ -1433,7 +1540,10 @@ def main(argv=None):
             for name in done[0].damaged if done else ():
                 print(f"Pack {name[:12]} is damaged, but nothing checked here needs it.")
         else:
-            s = store.restore(args.id, args.destination, only=args.only)
+            if args.command == "recover":
+                s = recover(store, args.original, args.destination, id=args.id)
+            else:
+                s = store.restore(args.id, args.destination, only=args.only)
             print(f"Restored {s.id} to {args.destination}. Every file was read back and compared.")
             if s.inexact:
                 print(f"This disk could not hold the exact permissions, time or spelling of {len(s.inexact)} paths, such as {s.inexact[0]}.")

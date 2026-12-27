@@ -36,25 +36,61 @@ there.create_from(["pg_dump", "mydb"], "mydb.sql")
 
 It needs Python 3.14 or newer, on macOS or Linux.
 
-## Estimate and test a local archive
+## Cold history
+
+When a file disappears from a checkout, Varvite can find the original path and retrieve a copy without restoring a whole backup. People and agents can use the same commands.
+
+```sh
+python3 varvite.py search  ~/backups/runs run-42 check.txt
+python3 varvite.py recover ~/backups/runs ~/experiments/run-42/reports/check.txt ~/recovered-run
+```
+
+The search reads snapshot manifests. Search terms match the source folder, relative path, date, ID or label, ignoring case. Varvite prints the full ID and paths relative to the original folder. The flag `--paths` includes files when the folder or label alone matches. The flag `--limit 50` raises the number of paths shown per snapshot. An SSH search brings back manifests without downloading file data.
+
+The recovery command expects the exact former absolute path and a new destination. If several snapshots contain the path, Varvite asks for a dated ID. The person running recovery can choose the version with `--id ID`. The command preserves the path below the original snapshot root. When the snapshot root was `run-42`, the example creates `~/recovered-run/reports/check.txt`.
+
+```python
+import varvite
+
+store = varvite.Store("~/backups/runs")
+for key, snapshot, paths in varvite.search(store, "run-42", "check.txt"):
+    print(key, snapshot.source, paths)
+varvite.recover(store, "~/experiments/run-42/reports/check.txt", "~/another-copy")
+```
+
+The [cold-history agent skill](skills/cold-history/SKILL.md) explains how to find old work, choose a version and recover a separate copy. The skill needs a trusted Varvite checkout and the location of a store. A person can link the skill directory into a compatible agent's skills folder. For example, a Codex user with no existing `cold-history` skill can run the following commands from the checkout root.
+
+```sh
+mkdir -p "$HOME/.codex/skills"
+python3 - <<'PYTHON'
+from pathlib import Path
+skill = Path("skills/cold-history").resolve(strict=True)
+(Path.home() / ".codex/skills/cold-history").symlink_to(skill, target_is_directory=True)
+PYTHON
+```
+
+A person who already has a custom cold-history skill should keep the existing installation. The public skill never schedules cleanup or removes sources.
+
+## Estimate and test an archive
 
 ```sh
 python3 varvite.py estimate ~/backups/runs ~/experiments/run-42
 python3 varvite.py archive ~/backups/runs ~/experiments/run-42 --label "completed run"
 ```
 
-The local commands also work as Python functions, `varvite.estimate(store, tree)` and `varvite.archive(store, tree)`.
+The commands also work as Python functions, `varvite.estimate(store, tree)` and `varvite.archive(store, tree)`.
 
-- `estimate` uses the real compression and deduplication code without creating a store or writing files. Repeated bytes
+- `estimate` works with a local store and uses the real compression and deduplication code without creating a store or writing files. Repeated bytes
   count extra whole-file copies within the source. New bytes count distinct pieces absent from the store. The allocation
   estimate rounds packs and the manifest to filesystem blocks. Compression of the timestamp can change the last few bytes.
   On macOS, Varvite asks the filesystem for private bytes, excludes hard-linked files from that figure and estimates the
   difference for a store on the same volume. Clones, local snapshots and filesystem overhead can change actual savings.
-- `archive` takes a complete snapshot and verifies the exact manifest. Varvite restores a temporary copy in the store,
-  compares paths, file bytes, link targets, file and directory modes, and modification times. Varvite checks the source
-  again and removes the trial copy. The destination system assigns permissions to symbolic links.
-  Allow free space for the archive plus the entire expanded tree. A failed trial can leave a snapshot. A hard kill can
-  leave a trial folder in `tmp/`. The caller must wait for success. **Varvite always keeps the source.** Any retirement
+- `archive` takes a complete snapshot and verifies the exact manifest. A local trial uses the store’s temporary directory.
+  An SSH trial downloads the required packs and restores a temporary copy on the sending machine.
+  Varvite compares paths, file bytes, link targets, file and directory modes, and modification times.
+  Varvite checks the source again and removes the trial copy. The destination system assigns permissions to symbolic links.
+  Allow free space for the archive, the entire expanded tree and any downloaded packs. A failed trial can leave a snapshot. A hard kill can
+  leave a trial folder in the store or system temporary directory. The caller must wait for success. **Varvite always keeps the source.** Any retirement
   workflow must separately ensure exclusive ownership, confirm metadata requirements and guard against later changes.
   The rest of the store format and the limitations under “What it promises” apply unchanged.
 

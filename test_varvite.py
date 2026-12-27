@@ -321,6 +321,69 @@ class ColdStorage(Case):
         self.assertFalse(list(self.store._tmp.iterdir()))
 
 
+class ColdHistory(Case):
+    def test_find_by_topic_and_old_path_after_move(self):
+        original = self.write("reports/Result.txt", b"original")
+        self.write("reports/extra", b"other")
+        before = picture(self.tree)
+        V.archive(self.store, self.tree, label="finished June run")
+        self.assertEqual(picture(self.tree), before)
+        self.tree.rename(self.top / "away")
+        (key, snap, paths), = V.search(self.store, "june", "result.TXT")
+        self.assertTrue(key.startswith(snap.id))
+        self.assertEqual(paths, ["reports/Result.txt"])
+        self.assertEqual(snap.entries()["reports/Result.txt"]["size"], 8)
+        self.assertEqual(len(list(V.search(self.store, original))), 1)
+        self.assertEqual(list(V.search(self.store, "no such topic")), [])
+        out = self.top / "copy"
+        V.recover(self.store, original, out)
+        self.assertEqual((out / "reports/Result.txt").read_bytes(), b"original")
+        self.assertFalse((out / "reports/extra").exists())
+        self.assertFalse(self.tree.exists())
+        with self.assertRaises(FileExistsError):
+            V.recover(self.store, original, out)
+
+    def test_reused_path_requires_a_dated_id(self):
+        original = self.write("answer", b"A")
+        first = self.store.create(self.tree)
+        original.write_bytes(b"B")
+        self.store.create(self.tree)
+        out = self.top / "copy"
+        with self.assertRaisesRegex(V.NotFound, "2 versions"):
+            V.recover(self.store, original, out)
+        with self.assertRaises(ValueError):
+            V.recover(self.store, original, out, id="latest")
+        with self.assertRaises(ValueError):
+            V.recover(self.store, "answer", out)
+        self.assertFalse(out.exists())
+        key = next(k for k, snap, _ in V.search(self.store) if snap.id == first.id)
+        V.recover(self.store, self.tree, out, id=key)
+        self.assertEqual((out / "answer").read_bytes(), b"A")
+        self.assertEqual(original.read_bytes(), b"B")
+
+    def test_unreadable_manifest_cannot_hide_another_version(self):
+        original = self.write("result", b"old")
+        damaged = self.store.create(self.tree)
+        original.write_bytes(b"new")
+        second = self.store.create(self.tree)
+        self.spoil(next(self.store.manifests.glob(damaged.id + "*")))
+        out = self.top / "copy"
+        with self.assertRaises(V.Damaged):
+            V.recover(self.store, original, out)
+        self.assertFalse(out.exists())
+        V.recover(self.store, original, out, id=second.id)
+        self.assertEqual((out / "result").read_bytes(), b"new")
+
+    def test_search_reads_no_packs(self):
+        self.write("logs/status", b"different")
+        self.store.create(self.tree, label="old")
+        self.spoil(self.packs()[0])
+        (_, _, paths), = V.search(self.store, "old", paths=True)
+        self.assertEqual(paths, ["logs", "logs/status"])
+        with self.assertRaises(V.Damaged):
+            V.recover(self.store, self.tree, self.top / "copy")
+
+
 class NeverOverwrites(Case):
     def test_restore_refuses_whatever_is_there(self):
         self.write("a", b"1")
@@ -862,6 +925,15 @@ class FromCommandFar(Far, FromCommand):
 
 class OnlyWhatIsNewFar(Far, OnlyWhatIsNew):
     test_a_pack_counts_what_small_pieces_take_beside_their_bytes = None  # looks inside a pack, which is made the same way
+
+
+class ColdHistoryFar(Far, ColdHistory):
+    def test_archive_needs_a_restore_back_here(self):
+        self.write("item", b"old")
+        with mock.patch.object(self.store, "restore", side_effect=V.Disconnected("gone")):
+            with self.assertRaises(V.Disconnected):
+                V.archive(self.store, self.tree)
+        self.assertEqual((self.tree / "item").read_bytes(), b"old")
 
 
 class OtherMachine(Far, Case):
