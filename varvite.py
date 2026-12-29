@@ -1812,6 +1812,7 @@ def main(argv=None):
                                        ("--progress-log", "log", "a line of key=value every 10 seconds, for a program or agent"),
                                        ("--no-progress", "none", "say nothing until done")):
                 shown.add_argument(flag, dest="progress", action="store_const", const=value, help=about)
+            shown.add_argument("-q", "--quiet", action="store_true", help="say nothing but warnings and errors")
         for argument, options in arguments:
             p.add_argument(argument, **options)
 
@@ -1836,8 +1837,8 @@ def main(argv=None):
     command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}),
             ("--placing", {"action": "store_true", "help": "let it make and rename folders anywhere this account can, as copy does"}))
     argv = sys.argv[1:] if argv is None else list(argv)
-    early = 0       # --progress-bar and its like may also come before the command
-    while early < len(argv) and argv[early] in ("--progress-bar", "--progress-log", "--no-progress"):
+    early = 0       # --progress-bar, --quiet and their like may also come before the command
+    while early < len(argv) and argv[early] in ("--progress-bar", "--progress-log", "--no-progress", "-q", "--quiet"):
         early += 1
     if early:
         argv = argv[early:early + 1] + argv[:early] + argv[early + 1:]
@@ -1848,22 +1849,25 @@ def main(argv=None):
     if args.command in ("create", "send") and not args.from_command and len(args.source) > 1:
         parser.error("one folder at a time")
     global _progress
-    shown = getattr(args, "progress", "none") or ("bar" if sys.stderr.isatty() else "none")
+    quiet = getattr(args, "quiet", False)
+    shown = "none" if quiet else getattr(args, "progress", "none") or ("bar" if sys.stderr.isatty() else "none")
+    say = (lambda *a, **k: None) if quiet else print     # what only reports success
+    warn = (lambda text: print(text, file=sys.stderr)) if quiet else print
     _progress = None if shown == "none" else _Progress(sys.stderr, shown == "bar")
     try:
         if args.command == "copy":
             if PLACE.fullmatch(args.source):
                 parser.error("copy sends a folder from this machine; run it on the machine that has the folder")
             done = copy(args.source, args.destination, store=args.store, exclude=args.exclude, python=args.python)
-            print(f"Copied to {done.destination}: {done.snapshot.files} files, {_size(done.snapshot.bytes)}. Read back and compared.")
+            say(f"Copied to {done.destination}: {done.snapshot.files} files, {_size(done.snapshot.bytes)}. Read back and compared.")
             if done.previous:
-                print(f"What was there is now {done.previous}")
+                say(f"What was there is now {done.previous}")
             if done.skipped:
-                print(f"Left out {len(done.skipped)} socket{'s' if len(done.skipped) != 1 else ''}, which cannot be copied:")
+                warn(f"Left out {len(done.skipped)} socket{'s' if len(done.skipped) != 1 else ''}, which cannot be copied:")
                 for path in done.skipped:
-                    print("  ", repr(path))
+                    warn(f"   {path!r}")
             if done.inexact:
-                print(f"This disk could not hold the exact permissions, time or spelling of {len(done.inexact)} paths, such as {done.inexact[0]}.")
+                warn(f"This disk could not hold the exact permissions, time or spelling of {len(done.inexact)} paths, such as {done.inexact[0]}.")
             return
         store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
         if args.command == "estimate" and isinstance(store, Remote):
@@ -1883,9 +1887,9 @@ def main(argv=None):
                 print(f"Warning: {len(e.damaged)} damaged pack(s).", file=sys.stderr)
         elif args.command == "archive":
             snap = archive(store, args.source, label=args.label)
-            print(f"{_line(snap)}\nVerified a full restore. Source kept.")
+            say(f"{_line(snap)}\nVerified a full restore. Source kept.")
             if snap.manifest:
-                print(f"Manifest: {snap.manifest}")
+                say(f"Manifest: {snap.manifest}")
         elif args.command == "search":
             if args.limit < 0:
                 parser.error("--limit must be nonnegative")
@@ -1906,9 +1910,9 @@ def main(argv=None):
                 s = store.create_from(args.source, args.from_command, label=args.label)
             else:
                 s = store.create(args.source[0], label=args.label, exclude=args.exclude)
-            print(f"{_line(s)}\nNew contents {_size(s.new_bytes)}, stored in {_size(s.stored_bytes)}. Read back and verified.")
+            say(f"{_line(s)}\nNew contents {_size(s.new_bytes)}, stored in {_size(s.stored_bytes)}. Read back and verified.")
             for name in s.damaged:
-                print(f"Pack {name[:12]} is damaged. What this snapshot needs of it is stored again. Run verify to see what older ones lost.")
+                warn(f"Pack {name[:12]} is damaged. What this snapshot needs of it is stored again. Run verify to see what older ones lost.")
         elif args.command == "list":
             found, unreadable = store._survey()
             for s in found:
@@ -1925,9 +1929,9 @@ def main(argv=None):
                 s = recover(store, args.original, args.destination, id=args.id)
             else:
                 s = store.restore(args.id, args.destination, only=args.only)
-            print(f"Restored {s.id} to {args.destination}. Every file was read back and compared.")
+            say(f"Restored {s.id} to {args.destination}. Every file was read back and compared.")
             if s.inexact:
-                print(f"This disk could not hold the exact permissions, time or spelling of {len(s.inexact)} paths, such as {s.inexact[0]}.")
+                warn(f"This disk could not hold the exact permissions, time or spelling of {len(s.inexact)} paths, such as {s.inexact[0]}.")
     except (VarviteError, OSError, ValueError) as problem:
         sys.exit(f"varvite: {problem}")
     finally:

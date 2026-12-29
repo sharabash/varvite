@@ -1410,6 +1410,13 @@ class Progress(unittest.TestCase):
             both = self.run_varvite("create", f"{tmp}/store", str(tree), "--progress-log", "--progress-bar")
             self.assertEqual(both.returncode, 2)
             self.assertIn("not allowed with", both.stderr)
+            for flags in (["-q", "create"], ["create", "--quiet"]):
+                silent = self.run_varvite(*flags, f"{tmp}/store", str(tree))
+                self.assertEqual((silent.returncode, silent.stdout, silent.stderr), (0, "", ""))
+            self.assertEqual(self.run_varvite("create", f"{tmp}/store", str(tree), "-q", "--progress-bar").returncode, 2)
+            failed = self.run_varvite("create", f"{tmp}/store", f"{tmp}/missing", "-q")
+            self.assertEqual((failed.returncode, failed.stdout), (1, ""))
+            self.assertIn("varvite:", failed.stderr)
             quiet = self.run_varvite("create", f"{tmp}/store", str(tree))
             self.assertEqual(quiet.stderr, "")
 
