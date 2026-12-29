@@ -36,7 +36,7 @@ there.create_from(["pg_dump", "mydb"], "mydb.sql")
 
 It needs Python 3.14 or newer, on macOS or Linux.
 
-`create`, `restore`, `recover` and `archive` can say how far they are, how fast, and the time left. `--progress-bar` draws one line
+`create`, `restore`, `recover` and `archive` can say how far they are, how fast, and the time left. `--progress-bar` draws a live panel
 for a person, and is the default in a terminal. `--progress-log` writes a line of `key=value` every 10 seconds, and one at the end
 of each phase, for a program or agent. Only one of the two can be given. `--no-progress` says nothing. While storing, both also
 show how small the new data gets and, from a sample of one piece in 16, about how small it would get if each piece were
