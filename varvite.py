@@ -40,7 +40,7 @@ try:
 except ImportError:
     raise ImportError("Varvite needs Python 3.14 or newer, which has Zstandard built in.") from None
 
-__all__ = ["estimate", "archive", "search", "recover", "Estimate", "Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
+__all__ = ["copy", "Copy", "estimate", "archive", "search", "recover", "Estimate", "Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
 
 FORMAT = 2            # 2: a file in several pieces may be cut anywhere. 1: every 8 MB. A snapshot without such a file is still written as 1
 BLOCK = 8 << 20       # the largest piece. A file up to this size is one piece; a larger one is cut where its contents suggest it
@@ -1078,6 +1078,97 @@ def recover(store, original, destination, *, id=None):
     return store.restore(key, destination, only=[rel])
 
 
+@dataclass(frozen=True)
+class Copy:
+    """A folder that copy() made. `previous` is where what had its name is now, or None if nothing had it."""
+    snapshot: Snapshot
+    destination: str
+    previous: str | None
+    inexact: tuple = ()     # paths whose permissions, time or spelling the destination's disk could not hold
+
+
+def copy(tree, destination, *, store=None, exclude=(), python="python3"):
+    """Make a folder, here or as HOST:FOLDER, hold what `tree` holds. Only what the store beside it lacks is sent.
+
+    A snapshot is taken into a store on the destination's machine, restored into a new folder there, checked, and only then given
+    the name. A folder that already has the name is renamed with the date, never changed or removed. `store` is a folder on that
+    machine; by default one under ~/.local/share/varvite/copy, named after the destination, so that the next copy sends little.
+    A relative path on another machine starts at the home folder there.
+    """
+    far = PLACE.fullmatch(os.fspath(destination))
+    folder = far[2] if far else os.fspath(destination)
+    named = os.path.normpath(folder.removeprefix("~/"))
+    if os.path.basename(folder.rstrip("/")) in ("", ".", "..", "~"):
+        raise ValueError(f"{destination!r} does not name a folder to make")
+    default = f".local/share/varvite/copy/{Path(named).name}-{hashlib.sha256(os.fsencode(named)).hexdigest()[:8]}"
+    store = os.fspath(store) if store else default if far else f"~/{default}"
+    if PLACE.fullmatch(store):
+        raise ValueError("the store is on the destination's machine, so give it as a folder there, without HOST:")
+    label = "copy to " + os.fsencode(folder).decode(errors="replace")
+    if far:
+        target = Remote(f"{far[1]}:{store}", python=python)
+        target._placeable(folder)   # before anything is written
+        snap = target.create(tree, exclude=exclude, label=label)
+        return target._place(snap.id, folder)
+    source, final, target = Path(tree).expanduser().resolve(strict=True), _spot(folder), Store(store)
+    if _within(source, final) or _within(final, source):
+        raise ValueError("the folder and its copy must not be inside one another")
+    _placeable(target, final)   # before anything is written
+    snap = target.create(tree, exclude=exclude, label=label)
+    return _place(target, snap.id, final)
+
+
+def _spot(destination):
+    """Where a name is: the folder it is in as the disk resolves it, links and '..' in turn, and the name itself unresolved."""
+    head, name = os.path.split(os.path.expanduser(os.fspath(destination)).rstrip("/"))
+    if name in ("", ".", ".."):
+        raise ValueError(f"{destination!r} does not name a folder to make")
+    return Path(os.path.realpath(head or "."), name)
+
+
+def _within(path, folder):
+    """Whether a path is a folder or below it, also on a disk where one folder can be spelled in two ways."""
+    path, folder = path.resolve(), folder.resolve()
+    return path.is_relative_to(folder) or folder.exists() and any(p.exists() and p.samefile(folder) for p in (path, *path.parents))
+
+
+def _placeable(store, final):
+    if final.is_symlink() or final.exists() and not final.is_dir():
+        raise VarviteError(f"{final} is not a folder, so it is left as it is")
+    if _within(store.root, final) or _within(final, store.root):
+        raise VarviteError(f"the store {store.root} and {final} must not be inside one another")
+
+
+def _place(store, id, destination):
+    """Restore a snapshot under a name. What has the name already is renamed out of the way once the new folder is complete."""
+    final = _spot(destination)
+    _placeable(store, final)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    new = final.parent / f".{final.name}.varvite-{os.urandom(4).hex()}"
+    snap = store.restore(id, new)
+    previous = None
+    try:
+        if os.path.lexists(final):
+            _placeable(store, final)
+            dated = f"{final.name}.{time.strftime('%Y-%m-%d-%H%M%S')}"
+            aside, n = final.with_name(dated), 1
+            while os.path.lexists(aside):
+                n += 1
+                aside = final.with_name(f"{dated}-{n}")
+            os.rename(final, aside)
+            previous = aside
+        _must_be_new(final)     # something may have taken the name since
+        os.rename(new, final)
+    except BaseException as problem:    # also when told to stop between the two renames
+        if previous and os.path.lexists(new) and not os.path.lexists(final):
+            os.rename(previous, final)
+        if isinstance(problem, OSError):
+            raise VarviteError(f"the copy is complete at {new}, but could not be named {final}: {problem}") from problem
+        raise
+    _settle_folder(final.parent)
+    return Copy(snap, str(final), previous and str(previous), snap.inexact)
+
+
 class Store(_Target):
     """A store on this machine."""
 
@@ -1377,7 +1468,7 @@ BOOT = ('import sys,json;print("\\nvarvite wants its code",*sys.version_info[:2]
 class _Line:
     """The conversation, seen from here."""
 
-    def __init__(self, host, root, python):
+    def __init__(self, host, root, python, placing=False):
         self.host = host
         self.ssh = subprocess.Popen([*SSH, "--", host, f"{python} -I -c '{BOOT}'"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
@@ -1387,7 +1478,8 @@ class _Line:
                     raise VarviteError(f"{host} has Python {'.'.join(greeting[-2:])}, and Varvite needs 3.14 or newer there. "
                                        "If it has one under another name, give that name with --python")
                 code = Path(__file__).read_bytes()
-                self._say({"argv": ["varvite", "receive", "--readable", "--", root], "size": len(code)}, code)
+                flags = ["--readable", "--placing"] if placing else ["--readable"]
+                self._say({"argv": ["varvite", "receive", *flags, "--", root], "size": len(code)}, code)
                 greeting = self._greeting()
             if greeting != ["varvite", "receives", str(PROTOCOL)]:
                 raise VarviteError(f"the Varvite installed on {host} is of another version")
@@ -1445,7 +1537,7 @@ def _size_of(about):
     return about["size"]
 
 
-def _receive(store, readable):
+def _receive(store, readable, placing=False):
     """The conversation, seen from the machine with the store. Unless it is readable, all the other side can do is add to it."""
     hear, say = sys.stdin.buffer, sys.stdout.buffer
     sys.stdout = sys.stderr  # nothing but answers may go to the other side
@@ -1470,6 +1562,19 @@ def _receive(store, readable):
                 if not readable:
                     about["created"] = None  # whoever may only add does not choose which snapshot is the newest
                 return _lines(_to_send(writer.publish(entries, about)))
+            case "placeable" if placing and readable:
+                _placeable(store, _spot(Path.home() / Path(about["destination"]).expanduser()))
+                return b""
+            case "place" if placing and readable:    # it writes outside the store, so leave to read is not enough
+                global _progress
+                if about["progress"] != "none":  # what is said here reaches the other side's screen through ssh
+                    os.environ["COLUMNS"] = str(about["columns"])
+                    _progress = _Progress(sys.stderr, about["progress"] == "bar")
+                try:
+                    done = _place(store, about["id"], Path.home() / Path(about["destination"]).expanduser())
+                finally:
+                    _progress = None
+                return _lines([_to_send(done.snapshot), done.destination, done.previous, done.inexact])
             case "survey" if readable:
                 found, unreadable = store._survey()
                 rows = [_to_send(s) for s in found]
@@ -1547,8 +1652,8 @@ class Remote(_Target):
         self.host, self.root, self.python, self.level = re.sub(r"[\[\]]", "", parts[1]), parts[2], python, level
 
     @contextlib.contextmanager
-    def _line(self):
-        line = _Line(self.host, self.root, self.python)
+    def _line(self, placing=False):
+        line = _Line(self.host, self.root, self.python, placing)
         try:
             yield line
         except BaseException:
@@ -1588,6 +1693,22 @@ class Remote(_Target):
                 yield name.removesuffix(".jsonl.zst"), replace(snap, manifest=None)
             if lost:
                 raise Damaged(list(lost.values()))
+
+    def _placeable(self, destination):
+        with self._line(placing=True) as line:
+            line.call("placeable", destination=destination)
+
+    def _place(self, id, destination):
+        """As _place, done by the other machine."""
+        shown = "none" if not _progress else "bar" if _progress.bar else "log"
+        try:
+            with self._line(placing=True) as line:
+                facts, final, previous, inexact = json.loads(line.call("place", id=id, destination=destination, progress=shown,
+                                                              columns=shutil.get_terminal_size().columns))
+        except Disconnected as problem:
+            raise Disconnected(f"{problem} while the folder was being made there. It may or may not have finished: look before "
+                               "running this again") from None
+        return Copy(_as_sent(facts), f"{self.host}:{final}", previous and f"{self.host}:{previous}", tuple(inexact))
 
     def get(self, id):
         """As Store.get."""
@@ -1650,9 +1771,10 @@ def main(argv=None):
 
     def command(name, help, *arguments):
         p = commands.add_parser(name, help=help, aliases=["send"] if name == "create" else [])
-        p.add_argument("store", help="a folder, or HOST:FOLDER to reach it with ssh")
+        if name != "copy":
+            p.add_argument("store", help="a folder, or HOST:FOLDER to reach it with ssh")
         p.add_argument("--python", default="python3", metavar="COMMAND", help="how to start Python 3.14 or newer on HOST")
-        if name in ("create", "restore", "recover", "archive"):
+        if name in ("create", "restore", "recover", "archive", "copy"):
             shown = p.add_mutually_exclusive_group()
             for flag, value, about in (("--progress-bar", "bar", "a bar redrawn in place, for a person (the default in a terminal)"),
                                        ("--progress-log", "log", "a line of key=value every 10 seconds, for a program or agent"),
@@ -1663,6 +1785,10 @@ def main(argv=None):
 
     command("create", "take a snapshot of a folder, or of what a command prints", ("source", {"nargs": "+", "help": "the folder, or after --from-command and -- the command"}),
             ("--from-command", {"metavar": "NAME", "help": "keep what a command prints, as a file with this name"}), ("--label", {"default": ""}),
+            ("--exclude", {"action": "append", "default": [], "metavar": "PATTERN", "help": "such as cache or '**/*.tmp'; may be repeated"}))
+    command("copy", "make a folder here or at HOST:FOLDER hold what this one holds", ("source", {"help": "a folder on this machine"}),
+            ("destination", {"help": "a folder, or HOST:FOLDER; what has that name already is renamed with the date"}),
+            ("--store", {"metavar": "FOLDER", "help": "where the destination's machine keeps the snapshots"}),
             ("--exclude", {"action": "append", "default": [], "metavar": "PATTERN", "help": "such as cache or '**/*.tmp'; may be repeated"}))
     command("estimate", "measure a snapshot without writing (local only)", ("source", {}), ("--label", {"default": ""}))
     command("archive", "prove a full restore and keep the source", ("source", {}), ("--label", {"default": ""}))
@@ -1675,7 +1801,14 @@ def main(argv=None):
     command("verify", "check one snapshot, or all", ("id", {"nargs": "?"}))
     command("restore", "write a snapshot out as a new folder", ("id", {"help": "an id from list, its beginning, or 'latest'"}), ("destination", {}),
             ("--only", {"action": "append", "default": [], "metavar": "PATH", "help": "a file or folder in the snapshot; may be repeated"}))
-    command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}))
+    command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}),
+            ("--placing", {"action": "store_true", "help": "let it make and rename folders anywhere this account can, as copy does"}))
+    argv = sys.argv[1:] if argv is None else list(argv)
+    early = 0       # --progress-bar and its like may also come before the command
+    while early < len(argv) and argv[early] in ("--progress-bar", "--progress-log", "--no-progress"):
+        early += 1
+    if early:
+        argv = argv[early:early + 1] + argv[:early] + argv[early + 1:]
     args = parser.parse_args(argv)
     for ending in (signal.SIGTERM, signal.SIGHUP):  # when told to stop, remove what is only half written first
         if signal.getsignal(ending) is signal.SIG_DFL:  # nohup, for one, has it ignored
@@ -1686,6 +1819,16 @@ def main(argv=None):
     shown = getattr(args, "progress", "none") or ("bar" if sys.stderr.isatty() else "none")
     _progress = None if shown == "none" else _Progress(sys.stderr, shown == "bar")
     try:
+        if args.command == "copy":
+            if PLACE.fullmatch(args.source):
+                parser.error("copy sends a folder from this machine; run it on the machine that has the folder")
+            done = copy(args.source, args.destination, store=args.store, exclude=args.exclude, python=args.python)
+            print(f"Copied to {done.destination}: {done.snapshot.files} files, {_size(done.snapshot.bytes)}. Read back and compared.")
+            if done.previous:
+                print(f"What was there is now {done.previous}")
+            if done.inexact:
+                print(f"This disk could not hold the exact permissions, time or spelling of {len(done.inexact)} paths, such as {done.inexact[0]}.")
+            return
         store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
         if args.command == "estimate" and isinstance(store, Remote):
             parser.error(f"{args.command} needs a local store")
@@ -1721,7 +1864,7 @@ def main(argv=None):
             if not shown:
                 print("No matching snapshots.")
         elif args.command == "receive":
-            _receive(store, args.readable)
+            _receive(store, args.readable, args.placing)
         elif args.command in ("create", "send"):
             if args.from_command:
                 s = store.create_from(args.source, args.from_command, label=args.label)
