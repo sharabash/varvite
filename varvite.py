@@ -295,6 +295,8 @@ def _capture(path, rel, within=None, sizes=None):
             for data in _cut(f) if sizes is not None else iter(lambda: f.read(BLOCK), b""):
                 size += len(data)
                 whole.update(data)
+                if _progress:
+                    _progress.add(len(data))
                 if sizes is not None and before.st_size > BLOCK:
                     blocks.append(_hash(data))
                     sizes[blocks[-1]] = len(data)
@@ -549,6 +551,8 @@ class _Packer:
         return [piece for piece in asked if piece not in held]
 
     def add(self, piece, data):
+        if _progress:
+            _progress.compare(piece, data, self.level)
         if self.filled + len(data) + EXTRA > PACK:
             self.flush()
         self.batch[piece] = data
@@ -558,10 +562,13 @@ class _Packer:
         if self.batch:
             pack = _make_pack(self.batch, self.level)
             self.known |= self.batch.keys()
-            self.new_bytes += sum(map(len, self.batch.values()))
+            added = sum(map(len, self.batch.values()))
+            self.new_bytes += added
             self.stored_bytes += len(pack)
             self.batch, self.filled = {}, 0  # before the pack is written and read back, which takes memory of its own
             self.writer.put(pack)
+            if _progress:
+                _progress.add(added, len(pack))
 
 
 def _make_pack(batch, level):
@@ -582,6 +589,173 @@ def _compressing(f, level):
 
 def _lines(*lines):
     return b"".join(json.dumps(line, separators=(",", ":")).encode() + b"\n" for line in lines)
+
+
+# --- progress ----------------------------------------------------------------------------------------------------
+
+SAMPLE = 16     # one new piece in this many is also compressed on its own, to estimate what compressing files one by one would take
+
+
+class _Progress:
+    """Says on stderr how far a long command is: as a panel redrawn in place for a person, or as lines of key=value for a program."""
+
+    def __init__(self, out, bar):
+        self.out, self.bar, self.name = out, bar, None
+        self.sample = self.alone = 0
+        self.color = not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+        try:
+            "█▏▁⠋✔·".encode(out.encoding or "ascii")
+            self.fancy = True
+        except (UnicodeError, LookupError):
+            self.fancy = False
+        self.drawn = self.ticks = 0     # lines of the panel now on screen, and redraws so far
+
+    def phase(self, name, total=None):
+        self.end()
+        self.name, self.total, self.done, self.stored = name, total, 0, 0
+        self.began = self.said = self.sampled = time.monotonic()
+        self.last, self.speeds, self.writes = (0, 0), [], []
+        if self.bar:
+            self.say()
+
+    def add(self, done=0, stored=0):
+        if self.name:
+            self.done += done
+            self.stored += stored
+            if time.monotonic() - self.said >= (0.1 if self.bar else 10):
+                self.say()
+
+    def compare(self, piece, data, level):
+        if int(piece[:8], 16) % SAMPLE == 0:
+            self.sample += len(data)
+            self.alone += len(zstd.compress(data, level))
+
+    def say(self, last=False):
+        self.said = time.monotonic()
+        taken = max(self.said - self.began, 1e-6)
+        rate = self.done / taken
+        part = min(1, self.done / self.total) if self.total else None
+        left = max(0, self.total - self.done) / rate if self.total and rate and not last else None
+        if self.bar:
+            self._draw(last, taken, rate, part, left)
+        else:
+            facts = {"phase": self.name, "state": "done" if last else "running", "bytes": self.done, "total_bytes": self.total,
+                     "percent": None if part is None else f"{100 * part:.1f}", "bytes_per_second": int(rate), "seconds": int(taken),
+                     "seconds_left": None if left is None else int(left)}
+            if self.stored:
+                facts |= {"compressed_bytes": self.stored, "compressed_bytes_per_second": int(self.stored / taken),
+                          "ratio": f"{self.done / self.stored:.2f}",
+                          "one_by_one_ratio_estimate": f"{self.sample / self.alone:.2f}" if self.alone else None}
+            self.out.write("progress " + " ".join(f"{k}={v}" for k, v in facts.items() if v is not None) + "\n")
+        self.out.flush()
+
+    def _meter(self, part, width, empty="░"):
+        """A bar, to an eighth of a column."""
+        if not self.fancy:
+            return "#" * int(part * width), "-" * (width - int(part * width))
+        whole, rest = divmod(int(part * width * 8), 8)
+        full = "█" * whole + (" ▏▎▍▌▋▊▉"[rest] if rest else "")
+        return full, (empty if self.fancy else "-") * (width - len(full))
+
+    def _spark(self, history):
+        top = max(history, default=0) or 1
+        marks = "▁▂▃▄▅▆▇█" if self.fancy else "_.-=+*#@"
+        return "".join(marks[int(v / top * 7)] for v in history)
+
+    def _draw(self, last, taken, rate, part, left):
+        columns = shutil.get_terminal_size().columns - 1
+        width = max(10, min(40, columns - 46))
+        dot = "·" if self.fancy else "-"
+        self.ticks += 1
+        if (gap := self.said - self.sampled) >= 0.4:    # the speed just now, not since the start
+            self.speeds = [*self.speeds, (self.done - self.last[0]) / gap][-24:]
+            self.writes = [*self.writes, (self.stored - self.last[1]) / gap][-24:]
+            self.sampled, self.last = self.said, (self.done, self.stored)
+
+        mark = ("✔" if self.fancy else "*") if last else ("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if self.fancy else "|/-\\")[self.ticks % (10 if self.fancy else 4)]
+        full, empty = self._meter(part if part is not None else 1 if last else 0, width)
+        line = [("32" if last else "36", f" {mark} "), ("1", f"{self.name:9}"), ("32" if last else "36", full), ("90", empty)]
+        line.append(("1", f" {100 * part:3.0f}%" if part is not None else "     "))
+        line.append(("", f"  {_size(self.done):>8}"))
+        if last:
+            line.append(("90", f"  {_size(rate)}/s {dot} {_time(taken)}"))
+        elif self.total:
+            line.append(("90", f" of {_size(self.total)}"))
+        lines = [line]
+
+        if not last:
+            def speed(name, history, average, color):
+                now = history[-1] if history else average
+                return [("90", f"     {name:11}"), (color, f"{self._spark(history):24}"), ("1", f"  {_size(now)}/s"),
+                        ("90", f" {dot} {now * 8 / 1e6:.0f} Mbit/s")]
+
+            lines.append(speed("speed", self.speeds, rate, "36"))
+            if self.stored:
+                lines.append(speed("to store", self.writes, self.stored / taken, "35"))
+            lines.append([("90", f"     elapsed    {_time(taken)}" + (f"     left  {_time(left)}" if left is not None else ""))])
+
+        if self.stored:     # the same bytes, three ways
+            rows = [("uncompressed", self.done, None, "37")]
+            if self.alone:
+                rows.append(("one by one", self.done * self.alone / self.sample, self.sample / self.alone, "33"))
+            rows.append(("varvite", self.stored, self.done / self.stored, "32"))
+            biggest = max(size for _, size, _, _ in rows)
+            lines.append([])
+            for name, size, ratio, color in rows:
+                full, empty = self._meter(size / biggest, width, " ")
+                lines.append([("90", f"     {name:14}"), (color, full), ("", empty), ("1", f"  {_size(size):>8}"),
+                              (color, f"  {ratio:.1f}x" if ratio else "")])
+            if self.alone:
+                lines.append([("90", f"     one by one is an estimate, from 1 piece in {SAMPLE}")])
+            lines.append([])
+
+        text = "".join(self._fit(line, columns) + "\x1b[K\n" for line in lines)
+        self.out.write((f"\x1b[{self.drawn}F" if self.drawn else "\r") + "\x1b[J" + text)
+        self.drawn = 0 if last else len(lines)     # a finished phase stays where it is
+
+    def _fit(self, line, columns):
+        """Colored parts as one line, cut to the terminal: a line that wrapped could not be redrawn."""
+        text = ""
+        for color, part in line:
+            part = part[:max(0, columns)]
+            columns -= len(part)
+            text += f"\x1b[{color}m{part}\x1b[0m" if color and part and self.color else part
+        return text
+
+    def end(self):
+        if self.name:
+            self.say(last=True)
+            self.name = None
+
+
+_progress = None    # a _Progress while the command line wants one
+
+
+def _rate(n):
+    return f"{_size(n)}/s ({n * 8 / 1e6:.0f} Mbit/s)"
+
+
+def _time(seconds):
+    m, sec = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02}m" if h else f"{m}m{sec:02}s" if m else f"{sec}s"
+
+
+def _tree_size(tree, exclude):
+    """About how much there is to read, from names and sizes alone."""
+    total = 0
+    for folder, folders, files in os.walk(tree):
+        rel = os.path.relpath(folder, tree)
+
+        def kept(name):
+            return not any(PurePosixPath(name if rel == "." else f"{rel}/{name}").full_match(p) for p in exclude)
+
+        folders[:] = filter(kept, folders)
+        for name in filter(kept, files):
+            with contextlib.suppress(OSError):
+                found = os.lstat(os.path.join(folder, name))
+                total += found.st_size if stat.S_ISREG(found.st_mode) else 0
+    return total
 
 
 # --- stores ------------------------------------------------------------------------------------------------------
@@ -608,6 +782,8 @@ class _Target:
         self._refuse(tree)
         with self._writer(wait) as writer:
             packer, sizes = _Packer(writer, self.level), {}
+            if _progress:
+                _progress.phase("reading", _tree_size(tree, exclude))
             entries = {e["path"]: e for e in _scan(tree, exclude=exclude, sizes=sizes)}
             if not entries or entries["."]["kind"] != "dir":
                 raise SourceChanged(f"{tree} is gone, or is no longer a folder")
@@ -663,7 +839,10 @@ def _pack_files(tree, entries, sizes, packer):
         for piece, offset, size in _placed(e, sizes):
             places.setdefault(piece, (e["path"].rpartition("/")[2], e["size"], e["path"], offset, size))
     # In that order: files of one name are often versions of one another, and next to each other only their differences take space.
-    for piece in sorted(packer.lacking(places), key=places.get):
+    wanted = sorted(packer.lacking(places), key=places.get)
+    if _progress:
+        _progress.phase("storing", sum(places[piece][-1] for piece in wanted))
+    for piece in wanted:
         *_, rel, offset, size = places[piece]
         data = b""
         if f := _open_regular(tree / rel):
@@ -679,6 +858,8 @@ def _pack_files(tree, entries, sizes, packer):
 
 
 def _finish(packer, entries, label, source, exclude, created):
+    if _progress:
+        _progress.end()
     snap = packer.writer.publish(entries, {"label": label, "source": str(source), "exclude": list(exclude),
                                            "created": created and created.astimezone().isoformat()})
     return replace(snap, new_bytes=packer.new_bytes, stored_bytes=snap.stored_bytes + packer.stored_bytes, _entries={e["path"]: e for e in entries})
@@ -1034,13 +1215,19 @@ class Store(_Target):
             raise OSError(errno.ENOSPC, f"the snapshot needs {size} bytes", str(final.parent))
         stage = Path(tempfile.mkdtemp(prefix=".varvite-", dir=final.parent))
         try:
+            if _progress:
+                _progress.phase("writing", size)
             self._fill(stage / "tree", entries)
+            if _progress:
+                _progress.phase("checking", size)
             restored = _by_our_names(_scan(stage / "tree"), {e["path"] for e in entries})
             facts = lambda e: e and [e.get(k) for k in ("kind", "size", "sha256", "target")]
             wanted = {e["path"]: e for e in entries}
             if differ := sorted(p for p in wanted.keys() | restored.keys() if facts(wanted.get(p)) != facts(restored.get(p))):
                 raise VarviteError(f"the restored folder differs from the snapshot in {len(differ)} paths, such as {differ[0]}")
             dress = lambda e: (e["path"], e["mtime_ns"], e.get("mode", 0) | READING[e["kind"]])
+            if _progress:
+                _progress.end()
             inexact = {e["path"] for e in entries if dress(e) != dress(restored[e["path"]])}
             if os.path.lexists(final):
                 raise FileExistsError(errno.EEXIST, "appeared while restoring", str(final))
@@ -1083,6 +1270,8 @@ class Store(_Target):
                     with open(path, "r+b") as f:
                         f.seek(offset)
                         f.write(data)
+                    if _progress:
+                        _progress.add(len(data))
         for e in entries:
             if e["kind"] == "link":
                 os.symlink(e["target"], top / e["path"])
@@ -1427,10 +1616,14 @@ class Remote(_Target):
                 if not NAME.fullmatch(name):
                     raise VarviteError(f"{self.host} named a file {name!r}, which no store has")
                 (near.root / folder).mkdir(exist_ok=True)
-                (near.root / folder / name).write_bytes(line.call("file", folder=folder, name=name))
+                (near.root / folder / name).write_bytes(data := line.call("file", folder=folder, name=name))
+                if _progress:
+                    _progress.add(len(data))
             try:
                 fetch("snapshots", name := self._get(line, id)[0])
                 needed = dict.fromkeys(piece for e in _choose(near.manifests / name, only) for piece in _pieces(e))
+                if _progress:
+                    _progress.phase("fetching")
                 for pack in json.loads(line.call("packs", b"".join(map(bytes.fromhex, needed)))):
                     fetch("packs", pack)
                 return replace(near.restore(name.partition(".")[0], final, only=only), manifest=None)
@@ -1459,6 +1652,12 @@ def main(argv=None):
         p = commands.add_parser(name, help=help, aliases=["send"] if name == "create" else [])
         p.add_argument("store", help="a folder, or HOST:FOLDER to reach it with ssh")
         p.add_argument("--python", default="python3", metavar="COMMAND", help="how to start Python 3.14 or newer on HOST")
+        if name in ("create", "restore", "recover", "archive"):
+            shown = p.add_mutually_exclusive_group()
+            for flag, value, about in (("--progress-bar", "bar", "a bar redrawn in place, for a person (the default in a terminal)"),
+                                       ("--progress-log", "log", "a line of key=value every 10 seconds, for a program or agent"),
+                                       ("--no-progress", "none", "say nothing until done")):
+                shown.add_argument(flag, dest="progress", action="store_const", const=value, help=about)
         for argument, options in arguments:
             p.add_argument(argument, **options)
 
@@ -1483,6 +1682,9 @@ def main(argv=None):
             signal.signal(ending, lambda number, frame: sys.exit(128 + number))
     if args.command in ("create", "send") and not args.from_command and len(args.source) > 1:
         parser.error("one folder at a time")
+    global _progress
+    shown = getattr(args, "progress", "none") or ("bar" if sys.stderr.isatty() else "none")
+    _progress = None if shown == "none" else _Progress(sys.stderr, shown == "bar")
     try:
         store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
         if args.command == "estimate" and isinstance(store, Remote):
@@ -1549,6 +1751,8 @@ def main(argv=None):
                 print(f"This disk could not hold the exact permissions, time or spelling of {len(s.inexact)} paths, such as {s.inexact[0]}.")
     except (VarviteError, OSError, ValueError) as problem:
         sys.exit(f"varvite: {problem}")
+    finally:
+        _progress = None
 
 
 if __name__ == "__main__":
