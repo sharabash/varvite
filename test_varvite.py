@@ -1302,6 +1302,17 @@ class CopyingFar(Far, Copying):
         self.assertIn("What was there is now there:", done.stdout)
 
 
+class PlacingNeedsItsOwnLeave(Case):
+    def test_leave_to_read_is_not_leave_to_place(self):
+        self.write("a", b"1")
+        snap = self.store.create(self.tree)
+        said = V._lines({"call": "place", "size": 0, "id": snap.id, "destination": str(self.top / "out"), "progress": "none", "columns": 80})
+        for flags in ([], ["--readable"]):
+            done = subprocess.run([sys.executable, HERE / "varvite.py", "receive", *flags, self.store.root], input=said, capture_output=True, timeout=20)
+            self.assertIn(b"does not answer the call", done.stdout, flags)
+            self.assertFalse((self.top / "out").exists())
+
+
 class Progress(unittest.TestCase):
     def run_varvite(self, *arguments):
         return subprocess.run([sys.executable, str(Path(__file__).with_name("varvite.py")), *arguments],
