@@ -42,6 +42,21 @@ of each phase, for a program or agent. Only one of the two can be given. `--no-p
 show how small the new data gets and, from a sample of one piece in 16, about how small it would get if each piece were
 compressed on its own.
 
+## Copy a folder
+
+```sh
+varvite copy ~/dev/project server:dev/project
+```
+
+`copy` takes a snapshot of the folder into a store on the destination's machine, restores it there into a new folder, checks it,
+and gives it the name. A folder that already has the name is renamed with the date, such as `project.2026-12-30-101500`. It is
+never changed or removed, so remove old ones yourself. The destination can also be a folder on this machine.
+
+The store stays, by default under `~/.local/share/varvite/copy` on the destination's machine, so the next copy sends only what
+changed. It takes disk space beside the folder itself; `--store` puts it elsewhere. Each copy writes the whole folder again.
+What `--exclude` leaves out is not in the new folder. As in any snapshot, a folder in use may be caught at different moments:
+for a git repository, copy while nothing commits, or check it afterwards with `git fsck`.
+
 ## Cold history
 
 When a file disappears from a checkout, Varvite can find the original path and retrieve a copy without restoring a whole backup. People and agents can use the same commands.
