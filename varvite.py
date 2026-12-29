@@ -40,7 +40,7 @@ try:
 except ImportError:
     raise ImportError("Varvite needs Python 3.14 or newer, which has Zstandard built in.") from None
 
-__all__ = ["estimate", "archive", "search", "recover", "Estimate", "Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
+__all__ = ["copy", "Copy", "estimate", "archive", "search", "recover", "Estimate", "Store", "Remote", "Snapshot", "VarviteError", "SourceChanged", "Damaged", "NotFound", "Busy", "Disconnected"]
 
 FORMAT = 2            # 2: a file in several pieces may be cut anywhere. 1: every 8 MB. A snapshot without such a file is still written as 1
 BLOCK = 8 << 20       # the largest piece. A file up to this size is one piece; a larger one is cut where its contents suggest it
@@ -1078,6 +1078,67 @@ def recover(store, original, destination, *, id=None):
     return store.restore(key, destination, only=[rel])
 
 
+@dataclass(frozen=True)
+class Copy:
+    """A folder that copy() made. `previous` is where what had its name is now, or None if nothing had it."""
+    snapshot: Snapshot
+    destination: str
+    previous: str | None
+
+
+def copy(tree, destination, *, store=None, exclude=(), python="python3"):
+    """Make a folder, here or as HOST:FOLDER, hold what `tree` holds. Only what the store beside it lacks is sent.
+
+    A snapshot is taken into a store on the destination's machine, restored into a new folder there, checked, and only then given
+    the name. A folder that already has the name is renamed with the date, never changed or removed. `store` is a folder on that
+    machine; by default one under ~/.local/share/varvite/copy, named after the destination, so that the next copy sends little.
+    A relative path on another machine starts at the home folder there.
+    """
+    far = PLACE.fullmatch(os.fspath(destination))
+    folder = far[2] if far else os.path.abspath(Path(destination).expanduser())
+    named = os.path.normpath(folder.removeprefix("~/"))
+    if named in (".", "..", "/", "~"):
+        raise ValueError(f"{destination!r} does not name a folder to make")
+    store = os.fspath(store) if store else f"{'' if far else '~/'}.local/share/varvite/copy/{Path(named).name}-{_hash(named.encode())[:8]}"
+    if PLACE.fullmatch(store):
+        raise ValueError("the store is on the destination's machine, so give it as a folder there, without HOST:")
+    if far:
+        target = Remote(f"{far[1]}:{store.removeprefix('~/')}", python=python)
+        snap = target.create(tree, exclude=exclude, label=f"copy to {folder}")
+        return target._place(snap.id, named)
+    source, final = Path(tree).expanduser().resolve(strict=True), Path(folder).resolve()
+    if source.is_relative_to(final) or final.is_relative_to(source):
+        raise ValueError("the folder and its copy must not be inside one another")
+    target = Store(store)
+    snap = target.create(tree, exclude=exclude, label=f"copy to {folder}")
+    return _place(target, snap.id, folder)
+
+
+def _place(store, id, destination):
+    """Restore a snapshot under a name. What has the name already is renamed out of the way once the new folder is complete."""
+    final = Path(os.path.abspath(Path(destination).expanduser()))
+    if final.is_symlink() or final.exists() and not final.is_dir():
+        raise VarviteError(f"{final} is not a folder, so it is left as it is")
+    if final.exists() and store.root.resolve().is_relative_to(final.resolve()):
+        raise VarviteError(f"the store is inside {final}, which is about to be renamed")
+    final.parent.mkdir(parents=True, exist_ok=True)
+    new = final.parent / f".{final.name}.varvite-{os.urandom(4).hex()}"
+    snap = store.restore(id, new)
+    previous = None
+    if os.path.lexists(final):
+        previous = final.with_name(f"{final.name}.{time.strftime('%Y-%m-%d-%H%M%S')}")
+        _must_be_new(previous)
+        os.rename(final, previous)
+    try:
+        os.rename(new, final)
+    except OSError as problem:
+        if previous:
+            os.rename(previous, final)
+        raise VarviteError(f"the copy is complete at {new}, but could not be named {final}: {problem}") from problem
+    _settle_folder(final.parent)
+    return Copy(snap, str(final), previous and str(previous))
+
+
 class Store(_Target):
     """A store on this machine."""
 
@@ -1470,6 +1531,16 @@ def _receive(store, readable):
                 if not readable:
                     about["created"] = None  # whoever may only add does not choose which snapshot is the newest
                 return _lines(_to_send(writer.publish(entries, about)))
+            case "place" if readable:
+                global _progress
+                if about["progress"] != "none":  # what is said here reaches the other side's screen through ssh
+                    os.environ["COLUMNS"] = str(about["columns"])
+                    _progress = _Progress(sys.stderr, about["progress"] == "bar")
+                try:
+                    done = _place(store, about["id"], about["destination"])
+                finally:
+                    _progress = None
+                return _lines([_to_send(done.snapshot), done.destination, done.previous])
             case "survey" if readable:
                 found, unreadable = store._survey()
                 rows = [_to_send(s) for s in found]
@@ -1589,6 +1660,18 @@ class Remote(_Target):
             if lost:
                 raise Damaged(list(lost.values()))
 
+    def _place(self, id, destination):
+        """As _place, done by the other machine."""
+        shown = "none" if not _progress else "bar" if _progress.bar else "log"
+        try:
+            with self._line() as line:
+                facts, final, previous = json.loads(line.call("place", id=id, destination=destination, progress=shown,
+                                                              columns=shutil.get_terminal_size().columns))
+        except Disconnected as problem:
+            raise Disconnected(f"{problem} while the folder was being made there. It may or may not have finished: look before "
+                               "running this again") from None
+        return Copy(_as_sent(facts), f"{self.host}:{final}", previous and f"{self.host}:{previous}")
+
     def get(self, id):
         """As Store.get."""
         with self._line() as line:
@@ -1650,9 +1733,10 @@ def main(argv=None):
 
     def command(name, help, *arguments):
         p = commands.add_parser(name, help=help, aliases=["send"] if name == "create" else [])
-        p.add_argument("store", help="a folder, or HOST:FOLDER to reach it with ssh")
+        if name != "copy":
+            p.add_argument("store", help="a folder, or HOST:FOLDER to reach it with ssh")
         p.add_argument("--python", default="python3", metavar="COMMAND", help="how to start Python 3.14 or newer on HOST")
-        if name in ("create", "restore", "recover", "archive"):
+        if name in ("create", "restore", "recover", "archive", "copy"):
             shown = p.add_mutually_exclusive_group()
             for flag, value, about in (("--progress-bar", "bar", "a bar redrawn in place, for a person (the default in a terminal)"),
                                        ("--progress-log", "log", "a line of key=value every 10 seconds, for a program or agent"),
@@ -1663,6 +1747,10 @@ def main(argv=None):
 
     command("create", "take a snapshot of a folder, or of what a command prints", ("source", {"nargs": "+", "help": "the folder, or after --from-command and -- the command"}),
             ("--from-command", {"metavar": "NAME", "help": "keep what a command prints, as a file with this name"}), ("--label", {"default": ""}),
+            ("--exclude", {"action": "append", "default": [], "metavar": "PATTERN", "help": "such as cache or '**/*.tmp'; may be repeated"}))
+    command("copy", "make a folder here or at HOST:FOLDER hold what this one holds", ("source", {"help": "a folder on this machine"}),
+            ("destination", {"help": "a folder, or HOST:FOLDER; what has that name already is renamed with the date"}),
+            ("--store", {"metavar": "FOLDER", "help": "where the destination's machine keeps the snapshots"}),
             ("--exclude", {"action": "append", "default": [], "metavar": "PATTERN", "help": "such as cache or '**/*.tmp'; may be repeated"}))
     command("estimate", "measure a snapshot without writing (local only)", ("source", {}), ("--label", {"default": ""}))
     command("archive", "prove a full restore and keep the source", ("source", {}), ("--label", {"default": ""}))
@@ -1676,6 +1764,12 @@ def main(argv=None):
     command("restore", "write a snapshot out as a new folder", ("id", {"help": "an id from list, its beginning, or 'latest'"}), ("destination", {}),
             ("--only", {"action": "append", "default": [], "metavar": "PATH", "help": "a file or folder in the snapshot; may be repeated"}))
     command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}))
+    argv = sys.argv[1:] if argv is None else list(argv)
+    early = 0       # --progress-bar and its like may also come before the command
+    while early < len(argv) and argv[early] in ("--progress-bar", "--progress-log", "--no-progress"):
+        early += 1
+    if early:
+        argv = argv[early:early + 1] + argv[:early] + argv[early + 1:]
     args = parser.parse_args(argv)
     for ending in (signal.SIGTERM, signal.SIGHUP):  # when told to stop, remove what is only half written first
         if signal.getsignal(ending) is signal.SIG_DFL:  # nohup, for one, has it ignored
@@ -1686,6 +1780,14 @@ def main(argv=None):
     shown = getattr(args, "progress", "none") or ("bar" if sys.stderr.isatty() else "none")
     _progress = None if shown == "none" else _Progress(sys.stderr, shown == "bar")
     try:
+        if args.command == "copy":
+            if PLACE.fullmatch(args.source):
+                parser.error("copy sends a folder from this machine; run it on the machine that has the folder")
+            done = copy(args.source, args.destination, store=args.store, exclude=args.exclude, python=args.python)
+            print(f"Copied to {done.destination}: {done.snapshot.files} files, {_size(done.snapshot.bytes)}. Read back and compared.")
+            if done.previous:
+                print(f"What was there is now {done.previous}")
+            return
         store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
         if args.command == "estimate" and isinstance(store, Remote):
             parser.error(f"{args.command} needs a local store")

@@ -1241,6 +1241,67 @@ class TheRest(Case):
         self.assertEqual([run(c, self.top / "mistyped").returncode for c in ("list", "verify")], [1, 1])
 
 
+class Copying(Case):
+    def target(self):
+        return self.top / "made/copy"
+
+    def copy(self, **more):
+        return V.copy(self.tree, self.target(), store=self.top / "beside", **more)
+
+    def test_the_old_folder_is_renamed_never_changed(self):
+        self.write("a", b"one"), self.write("skip.tmp", b"x")
+        first = self.copy(exclude="*.tmp")
+        self.assertEqual((first.previous, sorted(os.listdir(self.target()))), (None, ["a"]))
+        (self.target() / "only there").write_bytes(b"mine")
+        self.write("a", b"two")
+        second = self.copy()
+        self.assertEqual((self.target() / "a").read_bytes(), b"two")
+        self.assertEqual((Path(second.previous.removeprefix("there:")) / "only there").read_bytes(), b"mine")
+        self.assertEqual(sorted(os.listdir(self.target().parent)), sorted(["copy", Path(second.previous).name]))
+
+    def test_nothing_moves_when_the_restore_fails(self):
+        self.write("a", b"one")
+        self.copy()
+        with mock.patch.object(V.Store, "restore", side_effect=V.Damaged("no")), self.assertRaises(V.Damaged):
+            self.copy()
+        self.assertEqual(os.listdir(self.target().parent), ["copy"])
+
+    def test_a_file_or_link_with_the_name_is_left(self):
+        self.write("a", b"one")
+        self.target().parent.mkdir()
+        for make in (lambda: self.target().write_bytes(b"keep"), lambda: self.target().symlink_to(self.tree)):
+            make()
+            with self.assertRaises((V.VarviteError, ValueError)):
+                self.copy()
+            self.target().unlink()
+
+    def test_not_inside_itself(self):
+        self.write("a", b"one")
+        for destination in (self.tree, self.tree / "below", self.top):
+            with self.assertRaisesRegex(ValueError, "inside one another"):
+                V.copy(self.tree, destination, store=self.top / "beside")
+
+
+class CopyingFar(Far, Copying):
+    def copy(self, **more):
+        return V.copy(self.tree, f"there:{self.target()}", store=self.top / "beside", python=sys.executable, **more)
+
+    def test_nothing_moves_when_the_restore_fails(self):
+        pass    # the patch cannot reach the other process; the same code is tried above
+
+    def test_not_inside_itself(self):
+        pass    # two machines
+
+    def test_the_command_line_and_the_far_side_progress(self):
+        self.write("a", b"a" * 100_000)
+        for flags in (["--progress-log", "copy"], ["copy", "--progress-log"]):
+            done = subprocess.run([sys.executable, HERE / "varvite.py", *flags, self.tree, f"there:{self.target()}",
+                                   "--store", self.top / "beside", "--python", sys.executable], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("phase=checking state=done", done.stderr)
+        self.assertIn("What was there is now there:", done.stdout)
+
+
 class Progress(unittest.TestCase):
     def run_varvite(self, *arguments):
         return subprocess.run([sys.executable, str(Path(__file__).with_name("varvite.py")), *arguments],
