@@ -5,6 +5,7 @@ import json
 import os
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1322,6 +1323,14 @@ class Copying(Case):
         self.assertEqual(sorted(os.listdir(self.target().parent)), ["copy", "copy.now", "copy.now-2"])
 
 
+    def test_sockets_are_left_out_and_named(self):
+        self.write("a", b"one")
+        with V.contextlib.chdir(self.tree), socket.socket(socket.AF_UNIX) as server:
+            server.bind("[s].sock")     # a name that would be a pattern if it were not escaped
+            done = self.copy()
+        self.assertEqual((done.skipped, os.listdir(self.target())), (("[s].sock",), ["a"]))
+
+
 class CopyingFar(Far, Copying):
     def copy(self, **more):
         return V.copy(self.tree, f"there:{self.target()}", store=self.top / "beside", python=sys.executable, **more)
@@ -1368,6 +1377,16 @@ class PlacingNeedsItsOwnLeave(Case):
             self.assertFalse((self.top / "out").exists())
 
 
+class FindingPython(Far, Case):
+    def test_without_a_name_it_is_found(self):
+        self.write("a", b"1")
+        old = self.top / "bin/python3"      # first on the PATH there, and too old
+        old.write_text("#!/bin/sh\nexit 1\n")
+        old.chmod(0o755)
+        os.symlink(sys.executable, self.top / "bin/python3.14")
+        self.assertEqual(V.Remote(f"there:{self.top / 'store'}").create(self.tree).files, 1)
+
+
 class Progress(unittest.TestCase):
     def run_varvite(self, *arguments):
         return subprocess.run([sys.executable, str(Path(__file__).with_name("varvite.py")), *arguments],
@@ -1391,6 +1410,13 @@ class Progress(unittest.TestCase):
             both = self.run_varvite("create", f"{tmp}/store", str(tree), "--progress-log", "--progress-bar")
             self.assertEqual(both.returncode, 2)
             self.assertIn("not allowed with", both.stderr)
+            for flags in (["-q", "create"], ["create", "--quiet"]):
+                silent = self.run_varvite(*flags, f"{tmp}/store", str(tree))
+                self.assertEqual((silent.returncode, silent.stdout, silent.stderr), (0, "", ""))
+            self.assertEqual(self.run_varvite("create", f"{tmp}/store", str(tree), "-q", "--progress-bar").returncode, 2)
+            failed = self.run_varvite("create", f"{tmp}/store", f"{tmp}/missing", "-q")
+            self.assertEqual((failed.returncode, failed.stdout), (1, ""))
+            self.assertIn("varvite:", failed.stderr)
             quiet = self.run_varvite("create", f"{tmp}/store", str(tree))
             self.assertEqual(quiet.stderr, "")
 

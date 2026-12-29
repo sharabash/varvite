@@ -15,6 +15,7 @@ import contextlib
 import datetime
 import errno
 import fcntl
+import glob
 import hashlib
 import io
 import itertools
@@ -1085,9 +1086,10 @@ class Copy:
     destination: str
     previous: str | None
     inexact: tuple = ()     # paths whose permissions, time or spelling the destination's disk could not hold
+    skipped: tuple = ()     # sockets, which cannot be copied: a program makes its own when it starts
 
 
-def copy(tree, destination, *, store=None, exclude=(), python="python3"):
+def copy(tree, destination, *, store=None, exclude=(), python=None):
     """Make a folder, here or as HOST:FOLDER, hold what `tree` holds. Only what the store beside it lacks is sent.
 
     A snapshot is taken into a store on the destination's machine, restored into a new folder there, checked, and only then given
@@ -1105,17 +1107,39 @@ def copy(tree, destination, *, store=None, exclude=(), python="python3"):
     if PLACE.fullmatch(store):
         raise ValueError("the store is on the destination's machine, so give it as a folder there, without HOST:")
     label = "copy to " + os.fsencode(folder).decode(errors="replace")
+    skipped = _sockets(Path(tree).expanduser(), _listed(exclude))
+    exclude = (*_listed(exclude), *map(glob.escape, skipped))
     if far:
         target = Remote(f"{far[1]}:{store}", python=python)
         target._placeable(folder)   # before anything is written
         snap = target.create(tree, exclude=exclude, label=label)
-        return target._place(snap.id, folder)
+        return replace(target._place(snap.id, folder), skipped=skipped)
     source, final, target = Path(tree).expanduser().resolve(strict=True), _spot(folder), Store(store)
     if _within(source, final) or _within(final, source):
         raise ValueError("the folder and its copy must not be inside one another")
     _placeable(target, final)   # before anything is written
     snap = target.create(tree, exclude=exclude, label=label)
-    return _place(target, snap.id, final)
+    return replace(_place(target, snap.id, final), skipped=skipped)
+
+
+def _sockets(tree, exclude):
+    """The sockets in a tree, but for what is excluded anyway."""
+    found = []
+    for folder, folders, files in os.walk(tree):
+        rel = os.path.relpath(folder, tree)
+
+        def child(name):
+            return name if rel == "." else f"{rel}/{name}"
+
+        def kept(name):
+            return not any(PurePosixPath(child(name)).full_match(pattern) for pattern in exclude)
+
+        folders[:] = filter(kept, folders)
+        for name in filter(kept, files):
+            with contextlib.suppress(OSError):
+                if stat.S_ISSOCK(os.lstat(os.path.join(folder, name)).st_mode):
+                    found.append(child(name))
+    return tuple(sorted(found))
 
 
 def _spot(destination):
@@ -1465,12 +1489,20 @@ BOOT = ('import sys,json;print("\\nvarvite wants its code",*sys.version_info[:2]
         'm=json.loads(f.readline());sys.argv=m["argv"];exec(compile(f.read(m["size"]),"varvite.py","exec"))')
 
 
+# Run by sh on the other machine when no Python is named: the first one there that has what Varvite needs. A shell reached by
+# ssh often lacks ~/.local/bin on its PATH, and where uv installed Python it may have no python3.14 at all.
+FIND = ('for p in python3 python3.14 "$HOME/.local/bin/python3.14" /opt/homebrew/bin/python3.14 /usr/local/bin/python3.14 '
+        '"$(uv python find 3.14 2>/dev/null)" "$("$HOME/.local/bin/uv" python find 3.14 2>/dev/null)"; do '
+        '"$p" -c "import compression.zstd" >/dev/null 2>&1 && exec "$p" -I -c "$0"; done; exec python3 -I -c "$0"')
+
+
 class _Line:
     """The conversation, seen from here."""
 
     def __init__(self, host, root, python, placing=False):
         self.host = host
-        self.ssh = subprocess.Popen([*SSH, "--", host, f"{python} -I -c '{BOOT}'"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        start = f"{python} -I -c '{BOOT}'" if python else f"sh -c '{FIND}' '{BOOT}'"
+        self.ssh = subprocess.Popen([*SSH, "--", host, start], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
             greeting = self._greeting()
             if greeting[1] == "wants":
@@ -1646,7 +1678,7 @@ class _FarWriter:
 class Remote(_Target):
     """A store on another machine, reached with ssh. Varvite sends itself along, so all it needs there is Python 3.14 or newer."""
 
-    def __init__(self, place, *, python="python3", level=10):
+    def __init__(self, place, *, python=None, level=10):
         if not (parts := PLACE.fullmatch(place)):
             raise ValueError(f"{place!r} is not of the form HOST:STORE")
         self.host, self.root, self.python, self.level = re.sub(r"[\[\]]", "", parts[1]), parts[2], python, level
@@ -1773,13 +1805,14 @@ def main(argv=None):
         p = commands.add_parser(name, help=help, aliases=["send"] if name == "create" else [])
         if name != "copy":
             p.add_argument("store", help="a folder, or HOST:FOLDER to reach it with ssh")
-        p.add_argument("--python", default="python3", metavar="COMMAND", help="how to start Python 3.14 or newer on HOST")
+        p.add_argument("--python", metavar="COMMAND", help="how to start Python 3.14 or newer on HOST; found by itself if not given")
         if name in ("create", "restore", "recover", "archive", "copy"):
             shown = p.add_mutually_exclusive_group()
             for flag, value, about in (("--progress-bar", "bar", "a bar redrawn in place, for a person (the default in a terminal)"),
                                        ("--progress-log", "log", "a line of key=value every 10 seconds, for a program or agent"),
                                        ("--no-progress", "none", "say nothing until done")):
                 shown.add_argument(flag, dest="progress", action="store_const", const=value, help=about)
+            shown.add_argument("-q", "--quiet", action="store_true", help="say nothing but warnings and errors")
         for argument, options in arguments:
             p.add_argument(argument, **options)
 
@@ -1804,8 +1837,8 @@ def main(argv=None):
     command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}),
             ("--placing", {"action": "store_true", "help": "let it make and rename folders anywhere this account can, as copy does"}))
     argv = sys.argv[1:] if argv is None else list(argv)
-    early = 0       # --progress-bar and its like may also come before the command
-    while early < len(argv) and argv[early] in ("--progress-bar", "--progress-log", "--no-progress"):
+    early = 0       # --progress-bar, --quiet and their like may also come before the command
+    while early < len(argv) and argv[early] in ("--progress-bar", "--progress-log", "--no-progress", "-q", "--quiet"):
         early += 1
     if early:
         argv = argv[early:early + 1] + argv[:early] + argv[early + 1:]
@@ -1816,18 +1849,25 @@ def main(argv=None):
     if args.command in ("create", "send") and not args.from_command and len(args.source) > 1:
         parser.error("one folder at a time")
     global _progress
-    shown = getattr(args, "progress", "none") or ("bar" if sys.stderr.isatty() else "none")
+    quiet = getattr(args, "quiet", False)
+    shown = "none" if quiet else getattr(args, "progress", "none") or ("bar" if sys.stderr.isatty() else "none")
+    say = (lambda *a, **k: None) if quiet else print     # what only reports success
+    warn = (lambda text: print(text, file=sys.stderr)) if quiet else print
     _progress = None if shown == "none" else _Progress(sys.stderr, shown == "bar")
     try:
         if args.command == "copy":
             if PLACE.fullmatch(args.source):
                 parser.error("copy sends a folder from this machine; run it on the machine that has the folder")
             done = copy(args.source, args.destination, store=args.store, exclude=args.exclude, python=args.python)
-            print(f"Copied to {done.destination}: {done.snapshot.files} files, {_size(done.snapshot.bytes)}. Read back and compared.")
+            say(f"Copied to {done.destination}: {done.snapshot.files} files, {_size(done.snapshot.bytes)}. Read back and compared.")
             if done.previous:
-                print(f"What was there is now {done.previous}")
+                say(f"What was there is now {done.previous}")
+            if done.skipped:
+                warn(f"Left out {len(done.skipped)} socket{'s' if len(done.skipped) != 1 else ''}, which cannot be copied:")
+                for path in done.skipped:
+                    warn(f"   {path!r}")
             if done.inexact:
-                print(f"This disk could not hold the exact permissions, time or spelling of {len(done.inexact)} paths, such as {done.inexact[0]}.")
+                warn(f"This disk could not hold the exact permissions, time or spelling of {len(done.inexact)} paths, such as {done.inexact[0]}.")
             return
         store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
         if args.command == "estimate" and isinstance(store, Remote):
@@ -1847,9 +1887,9 @@ def main(argv=None):
                 print(f"Warning: {len(e.damaged)} damaged pack(s).", file=sys.stderr)
         elif args.command == "archive":
             snap = archive(store, args.source, label=args.label)
-            print(f"{_line(snap)}\nVerified a full restore. Source kept.")
+            say(f"{_line(snap)}\nVerified a full restore. Source kept.")
             if snap.manifest:
-                print(f"Manifest: {snap.manifest}")
+                say(f"Manifest: {snap.manifest}")
         elif args.command == "search":
             if args.limit < 0:
                 parser.error("--limit must be nonnegative")
@@ -1870,9 +1910,9 @@ def main(argv=None):
                 s = store.create_from(args.source, args.from_command, label=args.label)
             else:
                 s = store.create(args.source[0], label=args.label, exclude=args.exclude)
-            print(f"{_line(s)}\nNew contents {_size(s.new_bytes)}, stored in {_size(s.stored_bytes)}. Read back and verified.")
+            say(f"{_line(s)}\nNew contents {_size(s.new_bytes)}, stored in {_size(s.stored_bytes)}. Read back and verified.")
             for name in s.damaged:
-                print(f"Pack {name[:12]} is damaged. What this snapshot needs of it is stored again. Run verify to see what older ones lost.")
+                warn(f"Pack {name[:12]} is damaged. What this snapshot needs of it is stored again. Run verify to see what older ones lost.")
         elif args.command == "list":
             found, unreadable = store._survey()
             for s in found:
@@ -1889,9 +1929,9 @@ def main(argv=None):
                 s = recover(store, args.original, args.destination, id=args.id)
             else:
                 s = store.restore(args.id, args.destination, only=args.only)
-            print(f"Restored {s.id} to {args.destination}. Every file was read back and compared.")
+            say(f"Restored {s.id} to {args.destination}. Every file was read back and compared.")
             if s.inexact:
-                print(f"This disk could not hold the exact permissions, time or spelling of {len(s.inexact)} paths, such as {s.inexact[0]}.")
+                warn(f"This disk could not hold the exact permissions, time or spelling of {len(s.inexact)} paths, such as {s.inexact[0]}.")
     except (VarviteError, OSError, ValueError) as problem:
         sys.exit(f"varvite: {problem}")
     finally:

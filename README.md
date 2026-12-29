@@ -38,7 +38,8 @@ It needs Python 3.14 or newer, on macOS or Linux.
 
 `create`, `restore`, `recover` and `archive` can say how far they are, how fast, and the time left. `--progress-bar` draws a live panel
 for a person, and is the default in a terminal. `--progress-log` writes a line of `key=value` every 10 seconds, and one at the end
-of each phase, for a program or agent. Only one of the two can be given. `--no-progress` says nothing. While storing, both also
+of each phase, for a program or agent. `--no-progress` leaves only the closing summary, and `-q` or `--quiet` only warnings and
+errors. Only one of the four can be given. While storing, both also
 show how small the new data gets and, from a sample of one piece in 16, about how small it would get if each piece were
 compressed on its own.
 
@@ -54,7 +55,7 @@ never changed or removed, so remove old ones yourself. The destination can also 
 
 The store stays, by default under `~/.local/share/varvite/copy` on the destination's machine, so the next copy sends only what
 changed. It takes disk space beside the folder itself; `--store` puts it elsewhere. Each copy writes the whole folder again.
-What `--exclude` leaves out is not in the new folder. As in any snapshot, a folder in use may be caught at different moments:
+What `--exclude` leaves out is not in the new folder. Sockets cannot be copied; `copy` leaves them out and names them. As in any snapshot, a folder in use may be caught at different moments:
 for a git repository, copy while nothing commits, or check it afterwards with `git fsck`.
 
 ## Cold history
@@ -129,7 +130,8 @@ Use [restic](https://restic.net) or [Borg](https://www.borgbackup.org) for encry
 ## Another machine
 
 It has to let you in with ssh and have Python 3.14 or newer. Varvite need not be installed there: it sends itself along each time.
-If Python has another name there, say so: `--python python3.14`, or `--python "uv run --no-project --python 3.14 python"`.
+It looks for that Python by itself, also in `~/.local/bin` and among those uv installed. To choose one, say so:
+`--python python3.15`, or `--python "uv run --no-project --python 3.14 python"`.
 
 - **The other machine checks everything itself,** with the same code as a local store: each pack is read back from its disk and every
   piece compared with its SHA-256 before it counts. Its clock dates the snapshot.
