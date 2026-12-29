@@ -1241,6 +1241,133 @@ class TheRest(Case):
         self.assertEqual([run(c, self.top / "mistyped").returncode for c in ("list", "verify")], [1, 1])
 
 
+class Copying(Case):
+    def target(self):
+        return self.top / "made/copy"
+
+    def copy(self, **more):
+        return V.copy(self.tree, self.target(), store=self.top / "beside", **more)
+
+    def test_the_old_folder_is_renamed_never_changed(self):
+        self.write("a", b"one"), self.write("skip.tmp", b"x")
+        first = self.copy(exclude="*.tmp")
+        self.assertEqual((first.previous, sorted(os.listdir(self.target()))), (None, ["a"]))
+        (self.target() / "only there").write_bytes(b"mine")
+        self.write("a", b"two")
+        second = self.copy()
+        self.assertEqual((self.target() / "a").read_bytes(), b"two")
+        self.assertEqual((Path(second.previous.removeprefix("there:")) / "only there").read_bytes(), b"mine")
+        self.assertEqual(sorted(os.listdir(self.target().parent)), sorted(["copy", Path(second.previous).name]))
+
+    def test_nothing_moves_when_the_restore_fails(self):
+        self.write("a", b"one")
+        self.copy()
+        with mock.patch.object(V.Store, "restore", side_effect=V.Damaged("no")), self.assertRaises(V.Damaged):
+            self.copy()
+        self.assertEqual(os.listdir(self.target().parent), ["copy"])
+
+    def test_a_file_or_link_with_the_name_is_left(self):
+        self.write("a", b"one")
+        self.target().parent.mkdir()
+        for make in (lambda: self.target().write_bytes(b"keep"), lambda: self.target().symlink_to(self.tree)):
+            make()
+            with self.assertRaises((V.VarviteError, ValueError)):
+                self.copy()
+            self.target().unlink()
+
+    def test_not_inside_itself(self):
+        self.write("a", b"one")
+        for destination in (self.tree, self.tree / "below", self.top):
+            with self.assertRaisesRegex((ValueError, V.VarviteError), "inside one another"):
+                V.copy(self.tree, destination, store=self.top / "beside")
+
+
+    def test_a_store_and_destination_inside_one_another_touch_nothing(self):
+        self.write("a", b"one")
+        mine = self.top / "dst/tmp/pack-user"
+        mine.parent.mkdir(parents=True)
+        mine.write_bytes(b"keep")
+        for store, destination in ((self.top / "dst", self.top / "dst"), (self.top / "dst", self.top / "dst/tmp"),
+                                   (self.top / "dst/below", self.top / "dst")):
+            with self.assertRaisesRegex(V.VarviteError, "inside one another"):
+                V.copy(self.tree, destination, store=store)
+            self.assertEqual((mine.read_bytes(), os.listdir(self.top / "dst")), (b"keep", ["tmp"]))
+
+    def test_dots_after_a_link_go_where_the_disk_goes(self):
+        self.write("a", b"one")
+        (self.top / "other/deep").mkdir(parents=True), (self.top / "out").mkdir()
+        (self.top / "link").symlink_to(self.top / "other/deep")
+        V.copy(self.tree, f"{self.top}/link/../out", store=self.top / "beside")
+        self.assertEqual((os.listdir(self.top / "other/out"), os.listdir(self.top / "out")), (["a"], []))
+
+    def test_told_to_stop_between_the_renames(self):
+        self.write("a", b"one")
+        self.copy()
+        real, calls = os.rename, []
+
+        def rename(old, new):
+            calls.append(Path(old).name)
+            if Path(old).name.startswith(".copy.varvite-"):
+                raise SystemExit(143)
+            real(old, new)
+        store = V.Store(self.top / "beside")
+        with mock.patch.object(os, "rename", rename), self.assertRaises(SystemExit):
+            V._place(store, "latest", self.target())
+        self.assertEqual((self.target() / "a").read_bytes(), b"one")
+
+    def test_two_in_one_second(self):
+        self.write("a", b"one")
+        with mock.patch.object(V.time, "strftime", return_value="now"):
+            self.copy(), self.copy(), self.copy()
+        self.assertEqual(sorted(os.listdir(self.target().parent)), ["copy", "copy.now", "copy.now-2"])
+
+
+class CopyingFar(Far, Copying):
+    def copy(self, **more):
+        return V.copy(self.tree, f"there:{self.target()}", store=self.top / "beside", python=sys.executable, **more)
+
+    def test_nothing_moves_when_the_restore_fails(self):
+        pass    # the patch cannot reach the other process; the same code is tried above
+
+    def test_not_inside_itself(self):
+        pass    # two machines
+
+    # these call the local code; the far side runs the same
+    test_a_store_and_destination_inside_one_another_touch_nothing = None
+    test_dots_after_a_link_go_where_the_disk_goes = None
+    test_told_to_stop_between_the_renames = None
+    test_two_in_one_second = None
+
+    def test_a_store_inside_the_far_destination_touches_nothing(self):
+        self.write("a", b"one")
+        mine = self.top / "dst/tmp/pack-user"
+        mine.parent.mkdir(parents=True)
+        mine.write_bytes(b"keep")
+        with self.assertRaisesRegex(V.VarviteError, "inside one another"):
+            V.copy(self.tree, f"there:{self.top / 'dst'}", store=self.top / "dst", python=sys.executable)
+        self.assertEqual((mine.read_bytes(), os.listdir(self.top / "dst")), (b"keep", ["tmp"]))
+
+    def test_the_command_line_and_the_far_side_progress(self):
+        self.write("a", b"a" * 100_000)
+        for flags in (["--progress-log", "copy"], ["copy", "--progress-log"]):
+            done = subprocess.run([sys.executable, HERE / "varvite.py", *flags, self.tree, f"there:{self.target()}",
+                                   "--store", self.top / "beside", "--python", sys.executable], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("phase=checking state=done", done.stderr)
+        self.assertIn("What was there is now there:", done.stdout)
+
+
+class PlacingNeedsItsOwnLeave(Case):
+    def test_leave_to_read_is_not_leave_to_place(self):
+        self.write("a", b"1")
+        snap = self.store.create(self.tree)
+        said = V._lines({"call": "place", "size": 0, "id": snap.id, "destination": str(self.top / "out"), "progress": "none", "columns": 80})
+        for flags in ([], ["--readable"], ["--placing"]):
+            done = subprocess.run([sys.executable, HERE / "varvite.py", "receive", *flags, self.store.root], input=said, capture_output=True, timeout=20)
+            self.assertIn(b"does not answer the call", done.stdout, flags)
+            self.assertFalse((self.top / "out").exists())
+
+
 class Progress(unittest.TestCase):
     def run_varvite(self, *arguments):
         return subprocess.run([sys.executable, str(Path(__file__).with_name("varvite.py")), *arguments],
