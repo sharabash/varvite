@@ -1438,7 +1438,7 @@ BOOT = ('import sys,json;print("\\nvarvite wants its code",*sys.version_info[:2]
 class _Line:
     """The conversation, seen from here."""
 
-    def __init__(self, host, root, python):
+    def __init__(self, host, root, python, placing=False):
         self.host = host
         self.ssh = subprocess.Popen([*SSH, "--", host, f"{python} -I -c '{BOOT}'"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
@@ -1448,7 +1448,8 @@ class _Line:
                     raise VarviteError(f"{host} has Python {'.'.join(greeting[-2:])}, and Varvite needs 3.14 or newer there. "
                                        "If it has one under another name, give that name with --python")
                 code = Path(__file__).read_bytes()
-                self._say({"argv": ["varvite", "receive", "--readable", "--", root], "size": len(code)}, code)
+                flags = ["--readable", "--placing"] if placing else ["--readable"]
+                self._say({"argv": ["varvite", "receive", *flags, "--", root], "size": len(code)}, code)
                 greeting = self._greeting()
             if greeting != ["varvite", "receives", str(PROTOCOL)]:
                 raise VarviteError(f"the Varvite installed on {host} is of another version")
@@ -1506,7 +1507,7 @@ def _size_of(about):
     return about["size"]
 
 
-def _receive(store, readable):
+def _receive(store, readable, placing=False):
     """The conversation, seen from the machine with the store. Unless it is readable, all the other side can do is add to it."""
     hear, say = sys.stdin.buffer, sys.stdout.buffer
     sys.stdout = sys.stderr  # nothing but answers may go to the other side
@@ -1531,7 +1532,7 @@ def _receive(store, readable):
                 if not readable:
                     about["created"] = None  # whoever may only add does not choose which snapshot is the newest
                 return _lines(_to_send(writer.publish(entries, about)))
-            case "place" if readable:
+            case "place" if placing:    # it writes outside the store, so leave to read is not enough
                 global _progress
                 if about["progress"] != "none":  # what is said here reaches the other side's screen through ssh
                     os.environ["COLUMNS"] = str(about["columns"])
@@ -1618,8 +1619,8 @@ class Remote(_Target):
         self.host, self.root, self.python, self.level = re.sub(r"[\[\]]", "", parts[1]), parts[2], python, level
 
     @contextlib.contextmanager
-    def _line(self):
-        line = _Line(self.host, self.root, self.python)
+    def _line(self, placing=False):
+        line = _Line(self.host, self.root, self.python, placing)
         try:
             yield line
         except BaseException:
@@ -1664,7 +1665,7 @@ class Remote(_Target):
         """As _place, done by the other machine."""
         shown = "none" if not _progress else "bar" if _progress.bar else "log"
         try:
-            with self._line() as line:
+            with self._line(placing=True) as line:
                 facts, final, previous = json.loads(line.call("place", id=id, destination=destination, progress=shown,
                                                               columns=shutil.get_terminal_size().columns))
         except Disconnected as problem:
@@ -1763,7 +1764,8 @@ def main(argv=None):
     command("verify", "check one snapshot, or all", ("id", {"nargs": "?"}))
     command("restore", "write a snapshot out as a new folder", ("id", {"help": "an id from list, its beginning, or 'latest'"}), ("destination", {}),
             ("--only", {"action": "append", "default": [], "metavar": "PATH", "help": "a file or folder in the snapshot; may be repeated"}))
-    command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}))
+    command("receive", "answer a Varvite on another machine; for a key that may do nothing but add to this store", ("--readable", {"action": "store_true", "help": "let it read as well"}),
+            ("--placing", {"action": "store_true", "help": "let it make and rename folders anywhere this account can, as copy does"}))
     argv = sys.argv[1:] if argv is None else list(argv)
     early = 0       # --progress-bar and its like may also come before the command
     while early < len(argv) and argv[early] in ("--progress-bar", "--progress-log", "--no-progress"):
@@ -1823,7 +1825,7 @@ def main(argv=None):
             if not shown:
                 print("No matching snapshots.")
         elif args.command == "receive":
-            _receive(store, args.readable)
+            _receive(store, args.readable, args.placing)
         elif args.command in ("create", "send"):
             if args.from_command:
                 s = store.create_from(args.source, args.from_command, label=args.label)
