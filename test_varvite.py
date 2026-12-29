@@ -1241,5 +1241,32 @@ class TheRest(Case):
         self.assertEqual([run(c, self.top / "mistyped").returncode for c in ("list", "verify")], [1, 1])
 
 
+class Progress(unittest.TestCase):
+    def run_varvite(self, *arguments):
+        return subprocess.run([sys.executable, str(Path(__file__).with_name("varvite.py")), *arguments],
+                              capture_output=True, text=True)
+
+    def test_log_is_plain_lines_and_bar_cannot_join_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp, "tree")
+            tree.mkdir()
+            (tree / "a").write_bytes(b"a" * 100_000)
+            made = self.run_varvite("create", f"{tmp}/store", str(tree), "--progress-log")
+            self.assertEqual(made.returncode, 0, made.stderr)
+            self.assertIn("progress phase=reading state=done bytes=100000 total_bytes=100000 percent=100.0", made.stderr)
+            self.assertIn("phase=storing state=done", made.stderr)
+            self.assertNotIn("\x1b", made.stderr)
+            back = self.run_varvite("restore", f"{tmp}/store", "latest", f"{tmp}/out", "--progress-bar")
+            self.assertEqual(back.returncode, 0, back.stderr)
+            self.assertRegex(back.stderr, r"checking .*100%")
+            made = self.run_varvite("create", f"{tmp}/other", str(tree), "--progress-bar")
+            self.assertIn("uncompressed", made.stderr)
+            both = self.run_varvite("create", f"{tmp}/store", str(tree), "--progress-log", "--progress-bar")
+            self.assertEqual(both.returncode, 2)
+            self.assertIn("not allowed with", both.stderr)
+            quiet = self.run_varvite("create", f"{tmp}/store", str(tree))
+            self.assertEqual(quiet.stderr, "")
+
+
 if __name__ == "__main__":
     unittest.main()
