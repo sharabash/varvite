@@ -54,7 +54,7 @@ never changed or removed, so remove old ones yourself. The destination can also 
 
 The store stays, by default under `~/.local/share/varvite/copy` on the destination's machine, so the next copy sends only what
 changed. It takes disk space beside the folder itself; `--store` puts it elsewhere. Each copy writes the whole folder again.
-What `--exclude` leaves out is not in the new folder. As in any snapshot, a folder in use may be caught at different moments:
+What `--exclude` leaves out is not in the new folder. Sockets cannot be copied; `copy` leaves them out and names them. As in any snapshot, a folder in use may be caught at different moments:
 for a git repository, copy while nothing commits, or check it afterwards with `git fsck`.
 
 ## Cold history
@@ -129,7 +129,8 @@ Use [restic](https://restic.net) or [Borg](https://www.borgbackup.org) for encry
 ## Another machine
 
 It has to let you in with ssh and have Python 3.14 or newer. Varvite need not be installed there: it sends itself along each time.
-If Python has another name there, say so: `--python python3.14`, or `--python "uv run --no-project --python 3.14 python"`.
+It looks for that Python by itself, also in `~/.local/bin` and among those uv installed. To choose one, say so:
+`--python python3.15`, or `--python "uv run --no-project --python 3.14 python"`.
 
 - **The other machine checks everything itself,** with the same code as a local store: each pack is read back from its disk and every
   piece compared with its SHA-256 before it counts. Its clock dates the snapshot.
