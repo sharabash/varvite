@@ -1278,8 +1278,48 @@ class Copying(Case):
     def test_not_inside_itself(self):
         self.write("a", b"one")
         for destination in (self.tree, self.tree / "below", self.top):
-            with self.assertRaisesRegex(ValueError, "inside one another"):
+            with self.assertRaisesRegex((ValueError, V.VarviteError), "inside one another"):
                 V.copy(self.tree, destination, store=self.top / "beside")
+
+
+    def test_a_store_and_destination_inside_one_another_touch_nothing(self):
+        self.write("a", b"one")
+        mine = self.top / "dst/tmp/pack-user"
+        mine.parent.mkdir(parents=True)
+        mine.write_bytes(b"keep")
+        for store, destination in ((self.top / "dst", self.top / "dst"), (self.top / "dst", self.top / "dst/tmp"),
+                                   (self.top / "dst/below", self.top / "dst")):
+            with self.assertRaisesRegex(V.VarviteError, "inside one another"):
+                V.copy(self.tree, destination, store=store)
+            self.assertEqual((mine.read_bytes(), os.listdir(self.top / "dst")), (b"keep", ["tmp"]))
+
+    def test_dots_after_a_link_go_where_the_disk_goes(self):
+        self.write("a", b"one")
+        (self.top / "other/deep").mkdir(parents=True), (self.top / "out").mkdir()
+        (self.top / "link").symlink_to(self.top / "other/deep")
+        V.copy(self.tree, f"{self.top}/link/../out", store=self.top / "beside")
+        self.assertEqual((os.listdir(self.top / "other/out"), os.listdir(self.top / "out")), (["a"], []))
+
+    def test_told_to_stop_between_the_renames(self):
+        self.write("a", b"one")
+        self.copy()
+        real, calls = os.rename, []
+
+        def rename(old, new):
+            calls.append(Path(old).name)
+            if Path(old).name.startswith(".copy.varvite-"):
+                raise SystemExit(143)
+            real(old, new)
+        store = V.Store(self.top / "beside")
+        with mock.patch.object(os, "rename", rename), self.assertRaises(SystemExit):
+            V._place(store, "latest", self.target())
+        self.assertEqual((self.target() / "a").read_bytes(), b"one")
+
+    def test_two_in_one_second(self):
+        self.write("a", b"one")
+        with mock.patch.object(V.time, "strftime", return_value="now"):
+            self.copy(), self.copy(), self.copy()
+        self.assertEqual(sorted(os.listdir(self.target().parent)), ["copy", "copy.now", "copy.now-2"])
 
 
 class CopyingFar(Far, Copying):
@@ -1291,6 +1331,21 @@ class CopyingFar(Far, Copying):
 
     def test_not_inside_itself(self):
         pass    # two machines
+
+    # these call the local code; the far side runs the same
+    test_a_store_and_destination_inside_one_another_touch_nothing = None
+    test_dots_after_a_link_go_where_the_disk_goes = None
+    test_told_to_stop_between_the_renames = None
+    test_two_in_one_second = None
+
+    def test_a_store_inside_the_far_destination_touches_nothing(self):
+        self.write("a", b"one")
+        mine = self.top / "dst/tmp/pack-user"
+        mine.parent.mkdir(parents=True)
+        mine.write_bytes(b"keep")
+        with self.assertRaisesRegex(V.VarviteError, "inside one another"):
+            V.copy(self.tree, f"there:{self.top / 'dst'}", store=self.top / "dst", python=sys.executable)
+        self.assertEqual((mine.read_bytes(), os.listdir(self.top / "dst")), (b"keep", ["tmp"]))
 
     def test_the_command_line_and_the_far_side_progress(self):
         self.write("a", b"a" * 100_000)
@@ -1307,7 +1362,7 @@ class PlacingNeedsItsOwnLeave(Case):
         self.write("a", b"1")
         snap = self.store.create(self.tree)
         said = V._lines({"call": "place", "size": 0, "id": snap.id, "destination": str(self.top / "out"), "progress": "none", "columns": 80})
-        for flags in ([], ["--readable"]):
+        for flags in ([], ["--readable"], ["--placing"]):
             done = subprocess.run([sys.executable, HERE / "varvite.py", "receive", *flags, self.store.root], input=said, capture_output=True, timeout=20)
             self.assertIn(b"does not answer the call", done.stdout, flags)
             self.assertFalse((self.top / "out").exists())
