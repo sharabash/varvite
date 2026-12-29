@@ -1084,6 +1084,7 @@ class Copy:
     snapshot: Snapshot
     destination: str
     previous: str | None
+    inexact: tuple = ()     # paths whose permissions, time or spelling the destination's disk could not hold
 
 
 def copy(tree, destination, *, store=None, exclude=(), python="python3"):
@@ -1095,48 +1096,77 @@ def copy(tree, destination, *, store=None, exclude=(), python="python3"):
     A relative path on another machine starts at the home folder there.
     """
     far = PLACE.fullmatch(os.fspath(destination))
-    folder = far[2] if far else os.path.abspath(Path(destination).expanduser())
+    folder = far[2] if far else os.fspath(destination)
     named = os.path.normpath(folder.removeprefix("~/"))
-    if named in (".", "..", "/", "~"):
+    if os.path.basename(folder.rstrip("/")) in ("", ".", "..", "~"):
         raise ValueError(f"{destination!r} does not name a folder to make")
-    store = os.fspath(store) if store else f"{'' if far else '~/'}.local/share/varvite/copy/{Path(named).name}-{_hash(named.encode())[:8]}"
+    default = f".local/share/varvite/copy/{Path(named).name}-{hashlib.sha256(os.fsencode(named)).hexdigest()[:8]}"
+    store = os.fspath(store) if store else default if far else f"~/{default}"
     if PLACE.fullmatch(store):
         raise ValueError("the store is on the destination's machine, so give it as a folder there, without HOST:")
+    label = "copy to " + os.fsencode(folder).decode(errors="replace")
     if far:
-        target = Remote(f"{far[1]}:{store.removeprefix('~/')}", python=python)
-        snap = target.create(tree, exclude=exclude, label=f"copy to {folder}")
-        return target._place(snap.id, named)
-    source, final = Path(tree).expanduser().resolve(strict=True), Path(folder).resolve()
-    if source.is_relative_to(final) or final.is_relative_to(source):
+        target = Remote(f"{far[1]}:{store}", python=python)
+        target._placeable(folder)   # before anything is written
+        snap = target.create(tree, exclude=exclude, label=label)
+        return target._place(snap.id, folder)
+    source, final, target = Path(tree).expanduser().resolve(strict=True), _spot(folder), Store(store)
+    if _within(source, final) or _within(final, source):
         raise ValueError("the folder and its copy must not be inside one another")
-    target = Store(store)
-    snap = target.create(tree, exclude=exclude, label=f"copy to {folder}")
-    return _place(target, snap.id, folder)
+    _placeable(target, final)   # before anything is written
+    snap = target.create(tree, exclude=exclude, label=label)
+    return _place(target, snap.id, final)
+
+
+def _spot(destination):
+    """Where a name is: the folder it is in as the disk resolves it, links and '..' in turn, and the name itself unresolved."""
+    head, name = os.path.split(os.path.expanduser(os.fspath(destination)).rstrip("/"))
+    if name in ("", ".", ".."):
+        raise ValueError(f"{destination!r} does not name a folder to make")
+    return Path(os.path.realpath(head or "."), name)
+
+
+def _within(path, folder):
+    """Whether a path is a folder or below it, also on a disk where one folder can be spelled in two ways."""
+    path, folder = path.resolve(), folder.resolve()
+    return path.is_relative_to(folder) or folder.exists() and any(p.exists() and p.samefile(folder) for p in (path, *path.parents))
+
+
+def _placeable(store, final):
+    if final.is_symlink() or final.exists() and not final.is_dir():
+        raise VarviteError(f"{final} is not a folder, so it is left as it is")
+    if _within(store.root, final) or _within(final, store.root):
+        raise VarviteError(f"the store {store.root} and {final} must not be inside one another")
 
 
 def _place(store, id, destination):
     """Restore a snapshot under a name. What has the name already is renamed out of the way once the new folder is complete."""
-    final = Path(os.path.abspath(Path(destination).expanduser()))
-    if final.is_symlink() or final.exists() and not final.is_dir():
-        raise VarviteError(f"{final} is not a folder, so it is left as it is")
-    if final.exists() and store.root.resolve().is_relative_to(final.resolve()):
-        raise VarviteError(f"the store is inside {final}, which is about to be renamed")
+    final = _spot(destination)
+    _placeable(store, final)
     final.parent.mkdir(parents=True, exist_ok=True)
     new = final.parent / f".{final.name}.varvite-{os.urandom(4).hex()}"
     snap = store.restore(id, new)
     previous = None
-    if os.path.lexists(final):
-        previous = final.with_name(f"{final.name}.{time.strftime('%Y-%m-%d-%H%M%S')}")
-        _must_be_new(previous)
-        os.rename(final, previous)
     try:
+        if os.path.lexists(final):
+            _placeable(store, final)
+            dated = f"{final.name}.{time.strftime('%Y-%m-%d-%H%M%S')}"
+            aside, n = final.with_name(dated), 1
+            while os.path.lexists(aside):
+                n += 1
+                aside = final.with_name(f"{dated}-{n}")
+            os.rename(final, aside)
+            previous = aside
+        _must_be_new(final)     # something may have taken the name since
         os.rename(new, final)
-    except OSError as problem:
-        if previous:
+    except BaseException as problem:    # also when told to stop between the two renames
+        if previous and os.path.lexists(new) and not os.path.lexists(final):
             os.rename(previous, final)
-        raise VarviteError(f"the copy is complete at {new}, but could not be named {final}: {problem}") from problem
+        if isinstance(problem, OSError):
+            raise VarviteError(f"the copy is complete at {new}, but could not be named {final}: {problem}") from problem
+        raise
     _settle_folder(final.parent)
-    return Copy(snap, str(final), previous and str(previous))
+    return Copy(snap, str(final), previous and str(previous), snap.inexact)
 
 
 class Store(_Target):
@@ -1532,16 +1562,19 @@ def _receive(store, readable, placing=False):
                 if not readable:
                     about["created"] = None  # whoever may only add does not choose which snapshot is the newest
                 return _lines(_to_send(writer.publish(entries, about)))
-            case "place" if placing:    # it writes outside the store, so leave to read is not enough
+            case "placeable" if placing and readable:
+                _placeable(store, _spot(Path.home() / Path(about["destination"]).expanduser()))
+                return b""
+            case "place" if placing and readable:    # it writes outside the store, so leave to read is not enough
                 global _progress
                 if about["progress"] != "none":  # what is said here reaches the other side's screen through ssh
                     os.environ["COLUMNS"] = str(about["columns"])
                     _progress = _Progress(sys.stderr, about["progress"] == "bar")
                 try:
-                    done = _place(store, about["id"], about["destination"])
+                    done = _place(store, about["id"], Path.home() / Path(about["destination"]).expanduser())
                 finally:
                     _progress = None
-                return _lines([_to_send(done.snapshot), done.destination, done.previous])
+                return _lines([_to_send(done.snapshot), done.destination, done.previous, done.inexact])
             case "survey" if readable:
                 found, unreadable = store._survey()
                 rows = [_to_send(s) for s in found]
@@ -1661,17 +1694,21 @@ class Remote(_Target):
             if lost:
                 raise Damaged(list(lost.values()))
 
+    def _placeable(self, destination):
+        with self._line(placing=True) as line:
+            line.call("placeable", destination=destination)
+
     def _place(self, id, destination):
         """As _place, done by the other machine."""
         shown = "none" if not _progress else "bar" if _progress.bar else "log"
         try:
             with self._line(placing=True) as line:
-                facts, final, previous = json.loads(line.call("place", id=id, destination=destination, progress=shown,
+                facts, final, previous, inexact = json.loads(line.call("place", id=id, destination=destination, progress=shown,
                                                               columns=shutil.get_terminal_size().columns))
         except Disconnected as problem:
             raise Disconnected(f"{problem} while the folder was being made there. It may or may not have finished: look before "
                                "running this again") from None
-        return Copy(_as_sent(facts), f"{self.host}:{final}", previous and f"{self.host}:{previous}")
+        return Copy(_as_sent(facts), f"{self.host}:{final}", previous and f"{self.host}:{previous}", tuple(inexact))
 
     def get(self, id):
         """As Store.get."""
@@ -1789,6 +1826,8 @@ def main(argv=None):
             print(f"Copied to {done.destination}: {done.snapshot.files} files, {_size(done.snapshot.bytes)}. Read back and compared.")
             if done.previous:
                 print(f"What was there is now {done.previous}")
+            if done.inexact:
+                print(f"This disk could not hold the exact permissions, time or spelling of {len(done.inexact)} paths, such as {done.inexact[0]}.")
             return
         store = Remote(args.store, python=args.python) if PLACE.fullmatch(args.store) and args.command != "receive" else Store(args.store)
         if args.command == "estimate" and isinstance(store, Remote):
