@@ -1364,7 +1364,8 @@ class CopyingFar(Far, Copying):
                                    self.top / "beside", "--python", sys.executable, "--progress-bar"],
                                   capture_output=True, text=True, env=os.environ | {"TERM": "xterm", "NO_COLOR": unwanted})
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual("\x1b[32m" in done.stderr, colored, unwanted)
+            here, _, there = done.stderr.partition("writing")     # the other machine draws from here on
+            self.assertEqual(("\x1b[32m" in here, "\x1b[32m" in there), (colored, colored), unwanted)
 
     def test_the_command_line_and_the_far_side_progress(self):
         self.write("a", b"a" * 100_000)
