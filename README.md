@@ -41,19 +41,13 @@ there = varvite.Remote("server:backups/db")      # has the same methods
 there.create_from(["pg_dump", "mydb"], "mydb.sql")
 ```
 
-It needs Python 3.14 or newer, on macOS or Linux.
-
-`create`, `restore`, `recover` and `archive` can say how far they are, how fast, and the time left. `--progress-bar` draws a live panel
-for a person, and is the default in a terminal. `--progress-log` writes a line of `key=value` every 10 seconds, and one at the end
-of each phase, for a program or agent. `--no-progress` leaves only the closing summary, and `-q` or `--quiet` only warnings and
-errors. Only one of the four can be given. While storing, both also
-show how small the new data gets and, from a sample of one piece in 16, about how small it would get if each piece were
-compressed on its own.
+It needs Python 3.14 or newer, on macOS or Linux. In a terminal, long commands show a [progress panel](#progress). A program or
+an AI agent that runs Varvite should read [For agents](#for-agents).
 
 ## Copy a folder
 
 ```sh
-varvite copy ~/dev/project server:dev/project
+python3 varvite.py copy ~/dev/project server:dev/project
 ```
 
 `copy` takes a snapshot of the folder into a store on the destination's machine, restores it there into a new folder, checks it,
@@ -64,6 +58,67 @@ The store stays, by default under `~/.local/share/varvite/copy` on the destinati
 changed. It takes disk space beside the folder itself; `--store` puts it elsewhere. Each copy writes the whole folder again.
 What `--exclude` leaves out is not in the new folder. Sockets cannot be copied; `copy` leaves them out and names them. As in any snapshot, a folder in use may be caught at different moments:
 for a git repository, copy while nothing commits, or check it afterwards with `git fsck`.
+
+## Progress
+
+`create` (and `send`), `copy`, `restore`, `recover` and `archive` show how far they are. In a terminal that is a panel on stderr,
+redrawn in place and in color. This one is taking a snapshot:
+
+```
+ ✔ reading  █████████████████████████████████ 100%    777 MB  1.3 GB/s · 0s
+ ⠋ storing  ████████████░░░░░░░░░░░░░░░░░░░░░  37%    267 MB of 727 MB
+     speed      ▇█                        90.9 MB/s · 727 Mbit/s
+     to store   ▇█                        73.2 MB/s · 585 Mbit/s
+     elapsed    3s     left  5s
+
+     uncompressed  █████████████████████████████████    267 MB
+     one by one    ████████████████████████████████▉    266 MB  1.0x
+     varvite       ███████████████████████████▎         221 MB  1.2x
+     one by one is an estimate, from 1 piece in 16
+```
+
+The last three bars are the same new bytes: as they are, about how small they would get if each piece were compressed on its own,
+and as Varvite stores them. A snapshot reads and then stores; a restore writes and then checks, and fetches first when the store
+is on another machine. `--from-command` shows no progress.
+
+| Option | What you see |
+| --- | --- |
+| `--progress-bar` | The panel. This is the default in a terminal. |
+| `--progress-log` | Plain lines of `key=value`, for programs. See [For agents](#for-agents). |
+| `--no-progress` | Only the closing summary. This is what happens by default outside a terminal. |
+| `-q`, `--quiet` | Only warnings and errors. |
+
+Only one of them can be given. `NO_COLOR` turns the colors off.
+
+## For agents
+
+An agent or a script has no use for a panel. It should ask for what it wants:
+
+```sh
+python3 varvite.py copy ~/dev/project server:dev/project --progress-log   # follow a long run
+python3 varvite.py create server:backups/runs ~/experiments/run-42 -q      # only hear about trouble
+```
+
+`--progress-log` writes to stderr, at most every 10 seconds while bytes move, and once at the end of each phase:
+
+```
+progress phase=storing state=running bytes=660570023 total_bytes=860539148 percent=76.8 bytes_per_second=65674377 seconds=10 seconds_left=3 compressed_bytes=349902803 compressed_bytes_per_second=34787604 ratio=1.89 one_by_one_ratio_estimate=1.60
+```
+
+- `phase` is `reading`, `storing`, `fetching`, `writing` or `checking`. `state` is `running` or `done`. A field that does not apply
+  is left out. `total_bytes` of the reading phase is what names and sizes said before reading, so treat it as close, not exact.
+- Lines come only as bytes move. A quiet minute can be a slow disk or line, so wait for the process to end instead of guessing.
+- Results are printed on stdout, errors on stderr. The exit status is 0 on success, 1 when Varvite could not do it, and 2 for a
+  command line it does not understand. Only status 0 means that there is a snapshot or a copy.
+- Without a terminal there is no progress unless you ask. `ssh host 'varvite ...'` is such a case.
+- Before `copy`, know that it renames a folder that already has the destination's name, also one that is in use. Ask the person
+  first if they have not asked for that. The line "What was there is now ..." says where it went.
+- If `copy` reports that the line broke while the folder was being made, look at the destination before running it again.
+- From Python, progress is silent. `varvite.copy(...)` returns where the folder is, where the old one went (`previous`), and what
+  was left out (`skipped`) or could not be kept exactly (`inexact`). Errors are subclasses of `varvite.VarviteError`, apart from
+  the usual `OSError` and `ValueError`.
+
+To find and recover old work, agents have the [cold-history skill](skills/cold-history/SKILL.md).
 
 ## Cold history
 
@@ -159,6 +214,8 @@ server and this in `~/.ssh/authorized_keys` there:
 restrict,command="python3 varvite.py receive backups/db" ssh-ed25519 AAAA...
 ```
 
+Such a key cannot be used by `copy`, which writes outside the store. `receive` does that only when given `--placing`.
+
 ## What it promises
 
 - **`create` returns only after reading back.** Every new piece is read from the disk, unpacked and compared with its SHA-256. A
@@ -178,7 +235,7 @@ restrict,command="python3 varvite.py receive backups/db" ssh-ed25519 AAAA...
 
 It keeps folders, empty ones too, files, links as links, permissions and modification times. It does **not** keep owners, extended
 attributes, access lists, creation times or hard links (each name becomes its own file). A device, socket or pipe is an error,
-not a gap. A store is not encrypted; only its owner can read it.
+not a gap; only `copy` leaves sockets out, and names them. A store is not encrypted; only its owner can read it.
 
 ## Size
 
