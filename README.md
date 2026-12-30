@@ -12,6 +12,13 @@ python3 varvite.py verify  ~/backups/runs                      # or one snapshot
 python3 varvite.py restore ~/backups/runs latest ~/restored    # a new folder; add --only PATH for a part
 ```
 
+To make a folder on another machine hold what one here holds, without handling a store yourself, use
+[`copy`](#copy-a-folder):
+
+```sh
+python3 varvite.py copy ~/dev/project server:dev/project     # what has that name there is renamed, never overwritten
+```
+
 Any store can be on another machine, as `HOST:STORE`. Nothing is kept here, and only what that store lacks is sent. (As with
 `rsync`, a colon before the first slash means another machine. Write `./a:b` for a folder here with such a name.)
 
