@@ -88,7 +88,8 @@ is on another machine. `--from-command` shows no progress.
 | `--no-progress` | Only the closing summary. This is what happens by default outside a terminal. |
 | `-q`, `--quiet` | Only warnings and errors. |
 
-Only one of them can be given. `NO_COLOR` turns the colors off.
+Only one of them can be given. `NO_COLOR` turns the colors off, though the phases that the other machine draws during a `copy`
+stay in color unless your ssh forwards that variable.
 
 ## For agents
 
@@ -109,13 +110,14 @@ progress phase=storing state=running bytes=660570023 total_bytes=860539148 perce
   is left out. `total_bytes` of the reading phase is what names and sizes said before reading, so treat it as close, not exact.
 - Lines come only as bytes move. A quiet minute can be a slow disk or line, so wait for the process to end instead of guessing.
 - Results are printed on stdout, errors on stderr. The exit status is 0 on success, 1 when Varvite could not do it, and 2 for a
-  command line it does not understand. Only status 0 means that there is a snapshot or a copy.
+  command line it does not understand. Rely on a snapshot or a copy only after status 0; if the line broke at the end, it may
+  exist all the same.
 - Without a terminal there is no progress unless you ask. `ssh host 'varvite ...'` is such a case.
 - Before `copy`, know that it renames a folder that already has the destination's name, also one that is in use. Ask the person
   first if they have not asked for that. The line "What was there is now ..." says where it went.
 - If `copy` reports that the line broke while the folder was being made, look at the destination before running it again.
-- From Python, progress is silent. `varvite.copy(...)` returns where the folder is, where the old one went (`previous`), and what
-  was left out (`skipped`) or could not be kept exactly (`inexact`). Errors are subclasses of `varvite.VarviteError`, apart from
+- From Python, progress is silent. `varvite.copy(...)` returns where the folder is, where the old one went (`previous`), which
+  sockets were left out (`skipped`) and what could not be kept exactly (`inexact`). Errors are subclasses of `varvite.VarviteError`, apart from
   the usual `OSError` and `ValueError`.
 
 To find and recover old work, agents have the [cold-history skill](skills/cold-history/SKILL.md).
@@ -214,7 +216,7 @@ server and this in `~/.ssh/authorized_keys` there:
 restrict,command="python3 varvite.py receive backups/db" ssh-ed25519 AAAA...
 ```
 
-Such a key cannot be used by `copy`, which writes outside the store. `receive` does that only when given `--placing`.
+Such a key cannot be used by `copy`, which writes outside the store. `receive` does that only when given both `--readable` and `--placing`.
 
 ## What it promises
 
