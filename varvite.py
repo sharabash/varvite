@@ -1602,6 +1602,7 @@ def _receive(store, readable, placing=False):
                 if about["progress"] != "none":  # what is said here reaches the other side's screen through ssh
                     os.environ["COLUMNS"] = str(about["columns"])
                     _progress = _Progress(sys.stderr, about["progress"] == "bar")
+                    _progress.color = about.get("color", _progress.color)     # as chosen where it is read
                 try:
                     done = _place(store, about["id"], Path.home() / Path(about["destination"]).expanduser())
                 finally:
@@ -1733,10 +1734,11 @@ class Remote(_Target):
     def _place(self, id, destination):
         """As _place, done by the other machine."""
         shown = "none" if not _progress else "bar" if _progress.bar else "log"
+        color = bool(_progress and _progress.color)
         try:
             with self._line(placing=True) as line:
                 facts, final, previous, inexact = json.loads(line.call("place", id=id, destination=destination, progress=shown,
-                                                              columns=shutil.get_terminal_size().columns))
+                                                              color=color, columns=shutil.get_terminal_size().columns))
         except Disconnected as problem:
             raise Disconnected(f"{problem} while the folder was being made there. It may or may not have finished: look before "
                                "running this again") from None

@@ -88,8 +88,7 @@ is on another machine. `--from-command` shows no progress.
 | `--no-progress` | Only the closing summary. This is what happens by default outside a terminal. |
 | `-q`, `--quiet` | Only warnings and errors. |
 
-Only one of them can be given. `NO_COLOR` turns the colors off, though the phases that the other machine draws during a `copy`
-stay in color unless your ssh forwards that variable.
+Only one of them can be given. `NO_COLOR` turns the colors off.
 
 ## For agents
 

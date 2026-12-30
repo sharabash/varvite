@@ -1356,6 +1356,16 @@ class CopyingFar(Far, Copying):
             V.copy(self.tree, f"there:{self.top / 'dst'}", store=self.top / "dst", python=sys.executable)
         self.assertEqual((mine.read_bytes(), os.listdir(self.top / "dst")), (b"keep", ["tmp"]))
 
+    def test_the_other_machine_colors_only_if_this_one_does(self):
+        self.write("a", b"1")       # ssh does not carry NO_COLOR across by itself
+        (self.top / "bin/ssh").write_text(SSH.replace("for command; do :; done", "unset NO_COLOR TERM\nfor command; do :; done"))
+        for unwanted, colored in (("1", False), ("", True)):
+            done = subprocess.run([sys.executable, HERE / "varvite.py", "copy", self.tree, f"there:{self.target()}", "--store",
+                                   self.top / "beside", "--python", sys.executable, "--progress-bar"],
+                                  capture_output=True, text=True, env=os.environ | {"TERM": "xterm", "NO_COLOR": unwanted})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual("\x1b[32m" in done.stderr, colored, unwanted)
+
     def test_the_command_line_and_the_far_side_progress(self):
         self.write("a", b"a" * 100_000)
         for flags in (["--progress-log", "copy"], ["copy", "--progress-log"]):
