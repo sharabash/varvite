@@ -4,6 +4,11 @@ This repository is public. Varvite is one Python file, standard library only, Py
 
 Run `python3 -m unittest` before a commit. Every later version must read the stores in the `format-...` folders.
 
+## Branches
+
+`slave` is the development branch and the repository's default branch: commits and pull requests go there.
+`main` takes changes only when the maintainer says so.
+
 ## Git staging and attribution
 
 Never push to the remote `main` without explicit human permission.
